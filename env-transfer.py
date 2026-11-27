@@ -3,7 +3,7 @@
 import shutil
 
 source = ".env"
-destination = "api/.env" 
+destination = "components/.env" 
 shutil.copy2(source, destination)
 
 print("Copy Task Complete")

@@ -10,6 +10,7 @@ from playwright.sync_api import sync_playwright
 import keyring
 import classroom_example  # For testing and debugging
 import re
+import datetime as dt
 
 load_dotenv()
 
@@ -19,13 +20,12 @@ USER_DATA_DIR = "./.playwright_profile"
 
 # Your student credentials
 STUDENT_EMAIL = os.getenv("CLASSROOM_EMAIL")
-STUDENT_PASSWORD = keyring.get_password("classroom-api", STUDENT_EMAIL)
+STUDENT_PASSWORD = keyring.get_password("component.classroom", "email")
 
 # Validate environment variables before running
 if not STUDENT_EMAIL or not STUDENT_PASSWORD:
   raise ValueError(
-      "[Classroom Component] CRITICAL ERROR: CLASSROOM_EMAIL or CLASSROOM_PASSWORD is"
-      " not set in your .env file/keyring!"
+      "[Classroom Component] CRITICAL ERROR: CLASSROOM_EMAIL is not set in your .env file/or CLASSROOM_PASSWOR is not set in your Python keyring!"
   )
 
 # Load json files
@@ -36,7 +36,7 @@ classes = classList["classes"]
 
 file_lock = threading.Lock()
 
-def safe_write_feed(data_dict):
+def write(data_dict):
   with file_lock:
     try:
       with open(FEED_FILE, "w", encoding="utf-8") as f:
@@ -46,36 +46,131 @@ def safe_write_feed(data_dict):
       print(f"[Nova Classroom] Error writing to JSON feed: {e}")
 
 
-def parse_task_in_python(raw):
+def parse(raw):
   tasks = []
   print("Check 1")
   print(raw)
   print("Check 1 Finsh")
-  months = ["Jan","Feb","Mar","May","Apr","Jun","July","Aug","Sep","Oct","Nov","Dec"]
-  exclusionKeywords=["Posted"]
-  weekDays = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+  # Checkers/ Keywords
+  months = ["jan","feb","mar","may","apr","jun","july","aug","sep","oct","nov","dec"]
+  exclusionKeywords=["Due","Posted"]
+  dayKeywords = ["today","tomorrow"]
+  weekDays = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"]
+  dateall = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday","today","tomorrow"]
+  # Get today's date
+  today=dt.date.today()
+  today=str(today)
+  todayYear,todayMonth,todayDay = today.split("-")
+  todayYear = int(todayYear)
+  todayMonth = int(todayMonth)
+  todayDay = int(todayDay)
+  # Start loop for each item
   for i in range(len(raw)):
     taskRaw=raw[i]
     type = taskRaw["type"]
     infobar = taskRaw["raw_text"]
-    task = {"name":"ASSIGNMENT NAME","class":"class1","dateType":"posted","month":1,"day":1,"year":2026}
+    task = {"type":"PROBLEM","name":"NONPROCESS","class":"ERROR","dateType":"ERROR","year":1101,"month":10,"day":1}
     infobar = re.sub(r"\\(?:[nrtbfv\\'\"0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})","",infobar)
     if not taskRaw:
-      tasks = [{"name":"Nothing Today","class":"Che","dateType":"posted","month":1,"day":1,"year":2026}]
+      tasks = [{"name":"Nothing Today","class":"SYSTEM","dateType":"posted","year":todayYear,"month":todayMonth,"day":todayDay,}]
       return tasks
-
     infobar = infobar.lstrip(type)
-    for e in range(len(classes)):
-      eMatch = classes[e]
-      print(eMatch)
-      match = re.findall(eMatch,infobar)
+    for e in classes:
+      print(e)
+      match = re.findall(e,infobar)
       print(match)
-      if len(match) > 0:
-        matchs = match[0]
-        infobar = re.sub(matchs,"",infobar)
-        task[""]
+      if match:
+        classAssigned = match[0]
+        infobar = re.sub(classAssigned,"",infobar)
         break
-    
+    for t in exclusionKeywords:
+      match = re.search(t,infobar)
+      print(match)
+      if match:
+        break
+    if match:
+      print(match.span())
+      datetype = infobar[match.span()[0]:match.span()[1]].lower()
+      dates=infobar[match.span()[1]+1:].lower()
+      dateStrip = infobar[match.span()[0]:]
+      infobar = re.sub(dateStrip,"",infobar)
+    else:
+      for t in dateall:
+        print(infobar.lower())
+        match = list(re.finditer(t,infobar.lower()))
+        print(match)
+        if len(match) > 0:
+          break
+      print(match[0].span())
+      datetype = infobar[match[0].span()[0]:match[0].span()[1]].lower()
+      dates=infobar[match[0].span()[0]:match[1].span()[0]].lower()
+      infobar = infobar[:match[0].span()[0]]
+      print(dates)
+    for l in dateall:
+      print(l)
+      match = re.findall(l,dates)
+      print(match)
+      if match:
+        key = match[0]
+        dates = re.sub(key,"",dates)
+        break
+    if key == "today":
+      dateVar = dt.date(todayYear, todayMonth, todayDay)
+      day = todayDay
+      month = todayMonth
+      year = todayYear
+      weekday = dateVar.strftime("%A")
+      print(dates)
+      dates = re.sub(r",","",dates)
+      dates = re.sub(r" ","",dates)
+      print(dates)
+    elif key == "tomorrow":
+      dateVar = dt.date(todayYear, todayMonth, todayDay)
+      dateVarTo = dateVar + dt.timedelta(days=1)
+      day = dateVarTo.day
+      month = dateVarTo.month
+      year = dateVarTo.year
+      weekday = dateVar.strftime("%A")
+    else:
+      # Set Weekday
+      for z in weekDays:
+        print(z)
+        match = re.findall(z,dates)
+        print(match)
+        if match:
+          weekday = match[0]
+          dates = re.sub(weekday,"",dates)
+          break
+      print(weekday)
+      # Set Month
+      for e in range(len(months)):
+        matcher = months[e]
+        print(matcher)
+        match = re.findall(matcher,dates)
+        print(match)
+        if match:
+          month = int(e+1)
+          monthStr = str(match[0])
+          dates = re.sub(monthStr,"",dates)
+          break 
+      # Set day
+      match = re.findall(r"\d+(?=,)",dates)
+      day = match[0]
+      # Clean up leftovers
+      dates = re.sub(day,"",dates)
+      dates = re.sub(r",","",dates)
+      dates = re.sub(r" ","",dates)
+      # Set year
+      if dates == "":
+        year = todayYear
+      else:
+        year = dates
+    print(weekday)
+    print(day)
+    print(month)
+    print(year)
+    print(datetype)
+
   print("-----------------Check 2 ---------------------")
   print(infobar)
   print("------------- Check 2 Finsh ------------------")
@@ -114,11 +209,11 @@ def scrape_classroom():
     # Intelligent loop to handle Google, RapidIdentity, and verification speedbump steps dynamically
     for _ in range(15):
       page.wait_for_timeout(3000)
-      current_url = page.url
-      print(f"[Nova Classroom] Current URL: {current_url}")
+      currentUrl = page.url
+      print(f"[Nova Classroom] Current URL: {currentUrl}")
 
       # Confirm we have successfully reached Google Classroom and task rows are ready
-      if "classroom.google.com" in current_url:
+      if "classroom.google.com" in currentUrl:
         try:
           if page.evaluate(
               "() => document.baseURI.includes('classroom.google.com')"
@@ -132,63 +227,63 @@ def scrape_classroom():
           pass
 
       # 0. Handle Google "Verify it's you" Speedbump / Saml Confirmation Screen
-      if "speedbump" in current_url or "samlconfirmaccount" in current_url:
+      if "speedbump" in currentUrl or "samlconfirmaccount" in currentUrl:
         print("[Nova Classroom] Google account verification speedbump detected.")
-        continue_btn = page.locator(
+        continueSpeedbump = page.locator(
             'button:has-text("Continue"), button#submitButton,'
             ' button[type="submit"]'
         )
-        if continue_btn.count() > 0 and continue_btn.first.is_visible():
+        if continueSpeedbump.count() > 0 and continueSpeedbump.first.is_visible():
           print("[Nova Classroom] Clicking Continue on verification page...")
-          continue_btn.first.click()
+          continueSpeedbump.first.click()
           page.wait_for_timeout(4000)
         continue
 
       # 1. Handle Google Email / Identifier Screen
-      email_input = page.locator('input[type="email"], input#identifierId')
-      if email_input.count() > 0 and email_input.first.is_visible():
+      email = page.locator('input[type="email"], input#identifierId')
+      if email.count() > 0 and email.first.is_visible():
         print(f"[Nova Classroom] Entering Google email: {STUDENT_EMAIL}")
-        email_input.first.fill(STUDENT_EMAIL)
+        email.first.fill(STUDENT_EMAIL)
 
-        next_btn = page.locator('button#identifierNext, button:has-text("Next")')
-        if next_btn.count() > 0 and next_btn.first.is_visible():
-          next_btn.first.click()
+        next = page.locator('button#identifierNext, button:has-text("Next")')
+        if next.count() > 0 and next.first.is_visible():
+          next.first.click()
         else:
           page.keyboard.press("Enter")
         page.wait_for_timeout(4000)
         continue
 
       # 2. Handle RapidIdentity Username/Identification Screen
-      username_input = page.locator('input#identification')
-      if username_input.count() > 0 and username_input.first.is_visible():
+      username = page.locator('input#identification')
+      if username.count() > 0 and username.first.is_visible():
         print(f"[Nova Classroom] Entering RapidIdentity ID: {STUDENT_EMAIL}")
-        username_input.first.fill(STUDENT_EMAIL)
+        username.first.fill(STUDENT_EMAIL)
 
-        continue_btn = page.locator(
+        continueButton = page.locator(
             'button#authn-go-button, button:has-text("Continue")'
         )
-        if continue_btn.count() > 0 and continue_btn.first.is_visible():
-          continue_btn.first.click()
+        if continueButton.count() > 0 and continueButton.first.is_visible():
+          continueButton.first.click()
         else:
           page.keyboard.press("Enter")
         page.wait_for_timeout(4000)
         continue
 
       # 3. Handle Password Screen (Google or RapidIdentity)
-      password_input = page.locator(
+      password = page.locator(
           'input[type="password"], input#password, input[name="password"]'
       )
-      if password_input.count() > 0 and password_input.first.is_visible():
+      if password.count() > 0 and password.first.is_visible():
         print("[Nova Classroom] Entering password...")
-        password_input.first.fill(STUDENT_PASSWORD)
+        password.first.fill(STUDENT_PASSWORD)
 
-        submit_btn = page.locator(
+        submitButton = page.locator(
             'button#passwordNext, button#authn-go-button,'
             ' button:has-text("Sign In"), button#submitButton,'
             ' button[type="submit"], input[type="submit"]'
         )
-        if submit_btn.count() > 0 and submit_btn.first.is_visible():
-          submit_btn.first.click()
+        if submitButton.count() > 0 and submitButton.first.is_visible():
+          submitButton.first.click()
         else:
           page.keyboard.press("Enter")
 
@@ -219,8 +314,7 @@ def scrape_classroom():
 
     page.wait_for_timeout(2000)  # Final settle time for all task rows to populate DOM
 
-    # Extract raw data effortlessly in JS, let Python do the smart processing
-    raw_assignments = page.evaluate("""() => {
+    raw = page.evaluate("""() => {
       let rawData = [];
       const taskRows = document.querySelectorAll('li[data-role="task-row"]');
       
@@ -240,8 +334,8 @@ def scrape_classroom():
       return rawData;
     }""")
 
-    # Process all the data cleanly in Python (DISABLED)
-    # assignments = parse_task_in_python(raw_assignments)
+    # Parse Data 
+    # assignments = parse(raw)
 
     if not assignments:
       assignments = [{
@@ -255,7 +349,7 @@ def scrape_classroom():
         "assignments": assignments,
     }
 
-    safe_write_feed(data)
+    write(data)
     print(f"[Nova Classroom] Successfully scraped {len(assignments)} tasks.")
 
   except Exception as e:
@@ -275,4 +369,4 @@ def scrape_classroom():
 
 if __name__ == "__main__":
   #scrape_classroom() - ENABLE TO RUN SCRAPER
-  parse_task_in_python(classroom_example.test2)  # For testing and debugging:
+  parse(classroom_example.test2)  # For testing and debugging:

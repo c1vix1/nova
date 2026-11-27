@@ -1,5 +1,0 @@
-serial
-homeassistant_api
-dotenv
-playwrite
-keyring

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "NOVA Assistant"
+dynamic = ["version"]
+description = "Never Offline Visual Assistant"
+readme = "README.md"
+license = "GPL-3.0"
+license-files = ["LICEN[CS]E.*"]
+keywords = ["Assistant", "NOVA", "Visual Assistant"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python"
+]
+authors = [
+  {name = "c1vix1", email = "mail@mail.civixio.cc"}
+]
+maintainers = [
+  {name = "c1vix1", email = "mail@mail.civixio.cc"}
+]
+dependencies = [
+  "homeassistant-api",
+  "playwright",
+  "keyring",
+  "dotenv",
+]
+requires-python = ">= 3.8"
