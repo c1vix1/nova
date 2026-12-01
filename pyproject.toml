@@ -25,5 +25,8 @@ dependencies = [
   "playwright",
   "keyring",
   "dotenv",
+  "customtkinter",
+  "google-api-python-client",
+  "google-auth-oauthlib",
 ]
 requires-python = ">= 3.8"

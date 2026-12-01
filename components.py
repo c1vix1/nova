@@ -53,10 +53,11 @@ def components_status():
         status["home_assistant"] = {"ok": False, "error": str(e)}
     # Google Calendar
     try:
-        if os.getenv("CALENDER_API_KEY"):
+        creds_ok = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "credentials.json")) and os.path.getsize(os.path.join(os.path.dirname(os.path.abspath(__file__)), "credentials.json")) > 0
+        if creds_ok or os.getenv("CALENDER_API_KEY"):
             status["calendar"] = {"ok": True}
         else:
-            status["calendar"] = {"ok": False, "error": "CALENDER_API_KEY not set"}
+            status["calendar"] = {"ok": False, "error": "credentials.json or CALENDER_API_KEY not set"}
     except Exception as e:
         status["calendar"] = {"ok": False, "error": str(e)}
     # Classroom feed
