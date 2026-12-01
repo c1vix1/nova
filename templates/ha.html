@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="mb-4">Home Assistant</h1>
+{% if error %}
+  <div class="alert alert-danger">{{ error }}</div>
+{% endif %}
+<div class="card p-3 mb-3">
+  <h5>Configured Entities</h5>
+  <pre class="text-light">{{ entities_config | tojson(indent=2) }}</pre>
+</div>
+<div class="card p-3">
+  <h5>All Entities ({{ entities|length }})</h5>
+  {% if entities %}
+  <div class="table-responsive" style="max-height:400px;overflow:auto;">
+    <table class="table table-dark table-sm">
+      <thead><tr><th>Entity</th><th>State</th><th>Actions</th></tr></thead>
+      <tbody>
+        {% for eid, ent in entities.items() %}
+        <tr>
+          <td>{{ eid }}</td>
+          <td>{{ ent.state if ent is not none else '-' }}</td>
+          <td>
+            <form method="post" action="/homeassistant/toggle" style="display:inline">
+              <input type="hidden" name="entity_id" value="{{ eid }}">
+              <button class="btn btn-sm btn-outline-info">Toggle</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="text-secondary mb-0">No entities or not connected.</p>
+  {% endif %}
+</div>
+{% endblock %}

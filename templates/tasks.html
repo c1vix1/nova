@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="mb-4">Tasks</h1>
+<div class="card p-3 mb-4">
+  <h5>Add Task</h5>
+  <form method="post" action="/tasks/add" class="row g-2">
+    <div class="col-md-4">
+      <input name="title" class="form-control" placeholder="Title" required>
+    </div>
+    <div class="col-md-3">
+      <input name="due_date" type="date" class="form-control">
+    </div>
+    <div class="col-md-2">
+      <input name="due_time" type="time" class="form-control">
+    </div>
+    <div class="col-md-2">
+      <select name="priority" class="form-select">
+        <option value="0">Low</option>
+        <option value="1">Med</option>
+        <option value="2">High</option>
+      </select>
+    </div>
+    <div class="col-md-1">
+      <button class="btn btn-primary w-100">Add</button>
+    </div>
+    <div class="col-12">
+      <textarea name="description" class="form-control" rows="2" placeholder="Description (optional)"></textarea>
+    </div>
+  </form>
+</div>
+
+<div class="card p-3">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h5 class="mb-0">Task List</h5>
+    <form method="post" action="/tasks/clear" onsubmit="return confirm('Clear completed tasks?');">
+      <button class="btn btn-sm btn-outline-danger">Clear Completed</button>
+    </form>
+  </div>
+  {% if tasks %}
+  <div class="table-responsive">
+    <table class="table table-dark table-striped align-middle">
+      <thead>
+        <tr>
+          <th>Status</th><th>Title</th><th>Due</th><th>Priority</th><th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for t in tasks %}
+        <tr class="{% if t.status == 'done' %}text-decoration-line-through text-secondary{% endif %}">
+          <td>
+            {% if t.status == 'done' %}
+              <span class="badge bg-success">done</span>
+            {% else %}
+              <span class="badge bg-warning text-dark">pending</span>
+            {% endif %}
+          </td>
+          <td>
+            <strong>{{ t.title }}</strong>
+            {% if t.description %}<div class="small text-secondary">{{ t.description }}</div>{% endif %}
+          </td>
+          <td>{{ t.due_date or '-' }} {{ t.due_time or '' }}</td>
+          <td><span class="badge badge-priority-{{ t.priority }}">{{ t.priority }}</span></td>
+          <td>
+            {% if t.status != 'done' %}
+              <form method="post" action="/tasks/{{ t.id }}/done" style="display:inline">
+                <button class="btn btn-sm btn-success">Done</button>
+              </form>
+            {% else %}
+              <form method="post" action="/tasks/{{ t.id }}/reopen" style="display:inline">
+                <button class="btn btn-sm btn-secondary">Reopen</button>
+              </form>
+            {% endif %}
+            <form method="post" action="/tasks/{{ t.id }}/delete" style="display:inline" onsubmit="return confirm('Delete?');">
+              <button class="btn btn-sm btn-danger">Delete</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="text-secondary mb-0">No tasks yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

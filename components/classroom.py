@@ -1,5 +1,3 @@
-# Currentlly, Classroom Bot is not capturing some assigments and needs fixing
-# ENABLE PARSE FUNCTION IN PYTHON TO FIX ASSIGNMENT CAPTURE ON LINE 292
 import json
 import os
 import re
@@ -8,7 +6,6 @@ import time
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 import keyring
-import classroom_example  # For testing and debugging
 import re
 import datetime as dt
 
@@ -69,113 +66,130 @@ def parse(raw):
     taskRaw=raw[i]
     type = taskRaw["type"]
     infobar = taskRaw["raw_text"]
-    task = {"type":"PROBLEM","name":"NONPROCESS","class":"ERROR","dateType":"ERROR","year":1101,"month":10,"day":1}
+    task = {"name":"NONPROCESS","class":"ERROR","dateType":"ERROR","year":1101,"month":10,"day":1,"hour":11,"minute":59,"period":"pm"}
     infobar = re.sub(r"\\(?:[nrtbfv\\'\"0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})","",infobar)
+    infobar = re.sub(r"\n", "", infobar)
     if not taskRaw:
-      tasks = [{"name":"Nothing Today","class":"SYSTEM","dateType":"posted","year":todayYear,"month":todayMonth,"day":todayDay,}]
+      tasks = [{"name":"Nothing Today","class":"SYSTEM","dateType":"posted","year":todayYear,"month":todayMonth,"day":todayDay,"hour":11,"minute":59,"period":"pm"}]
       return tasks
     infobar = infobar.lstrip(type)
     for e in classes:
-      print(e)
       match = re.findall(e,infobar)
-      print(match)
       if match:
         classAssigned = match[0]
         infobar = re.sub(classAssigned,"",infobar)
         break
+    print(f"Class Assigned: {classAssigned}")
     for t in exclusionKeywords:
       match = re.search(t,infobar)
-      print(match)
       if match:
+        # print(f"Found Keyword: {match}")
         break
+    print(infobar)
     if match:
-      print(match.span())
       datetype = infobar[match.span()[0]:match.span()[1]].lower()
       dates=infobar[match.span()[1]+1:].lower()
       dateStrip = infobar[match.span()[0]:]
       infobar = re.sub(dateStrip,"",infobar)
+      # print("Seperation: "+dates)
     else:
+      # print(f"No keyword Found {match}")
       for t in dateall:
-        print(infobar.lower())
         match = list(re.finditer(t,infobar.lower()))
-        print(match)
         if len(match) > 0:
           break
-      print(match[0].span())
-      datetype = infobar[match[0].span()[0]:match[0].span()[1]].lower()
-      dates=infobar[match[0].span()[0]:match[1].span()[0]].lower()
-      infobar = infobar[:match[0].span()[0]]
-      print(dates)
+      try:
+        datetype = infobar[match[0].span()[0]:match[0].span()[1]].lower()
+        dates=infobar[match[0].span()[0]:match[1].span()[0]].lower()
+        infobar = infobar[:match[0].span()[0]]
+      except IndexError:
+        datetype = infobar[match[0].span()[0]:match[0].span()[1]].lower()
+        dates=infobar[match[0].span()[0]:].lower()
+        infobar = infobar[:match[0].span()[0]]
+      print("Seperation: "+dates)
     for l in dateall:
-      print(l)
       match = re.findall(l,dates)
-      print(match)
       if match:
         key = match[0]
         dates = re.sub(key,"",dates)
         break
+    # print("keydates "+key)
     if key == "today":
+      # print("Key: "+key)
       dateVar = dt.date(todayYear, todayMonth, todayDay)
       day = todayDay
       month = todayMonth
       year = todayYear
       weekday = dateVar.strftime("%A")
-      print(dates)
       dates = re.sub(r",","",dates)
       dates = re.sub(r" ","",dates)
-      print(dates)
+      times = re.search(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\s?([aApP][mM])\b",dates)
+      hour, minute, period = times.groups()
     elif key == "tomorrow":
+      # print("Key: "+key)
       dateVar = dt.date(todayYear, todayMonth, todayDay)
       dateVarTo = dateVar + dt.timedelta(days=1)
       day = dateVarTo.day
       month = dateVarTo.month
       year = dateVarTo.year
       weekday = dateVar.strftime("%A")
+      dates = re.sub(r",","",dates)
+      dates = re.sub(r" ","",dates)
+      times = re.search(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\s?([aApP][mM])\b",dates)
+      hour, minute, period = times.groups()
+      hour = int(hour)
+      minute = int(minute)
     else:
+      print("Key: "+key)
       # Set Weekday
-      for z in weekDays:
-        print(z)
-        match = re.findall(z,dates)
-        print(match)
-        if match:
-          weekday = match[0]
-          dates = re.sub(weekday,"",dates)
-          break
-      print(weekday)
+      weekday = key
+      # print("Weekday: "+weekday)
       # Set Month
       for e in range(len(months)):
         matcher = months[e]
-        print(matcher)
         match = re.findall(matcher,dates)
-        print(match)
         if match:
           month = int(e+1)
           monthStr = str(match[0])
           dates = re.sub(monthStr,"",dates)
           break 
+      # print(f"month: {month}")
       # Set day
-      match = re.findall(r"\d+(?=,)",dates)
+      dates = re.sub(r" ","",dates)
+      match = re.findall(r",\s*(\d+)",dates)
       day = match[0]
+      # print("day: "+day)
       # Clean up leftovers
       dates = re.sub(day,"",dates)
       dates = re.sub(r",","",dates)
       dates = re.sub(r" ","",dates)
+      print("Cleaned "+dates)
       # Set year
       if dates == "":
         year = todayYear
       else:
         year = dates
-    print(weekday)
-    print(day)
-    print(month)
-    print(year)
-    print(datetype)
+      # print(f"year {year}")
+    if datetype.lower() != "posted":
+      datetype = "due"
+    hour = 11
+    minute = 59
+    period = "pm"
 
+    task["type"] = type
+    task["class"] = classAssigned
+    task["name"] = infobar
+    task["dateType"] = datetype
+    task["day"] = day
+    task["month"] = month
+    task["year"] = year
+    task["hour"] = hour
+    task["minute"] = minute
+    task["period"] = period
+    tasks.append(task)
   print("-----------------Check 2 ---------------------")
-  print(infobar)
+  print(tasks)
   print("------------- Check 2 Finsh ------------------")
-        
-    
   return tasks
 
 
@@ -185,7 +199,7 @@ def scrape_classroom():
   try:
     context = p.chromium.launch_persistent_context(
         user_data_dir=USER_DATA_DIR,
-        headless=False,  # Keep False so you can monitor the login flow
+        headless=True,  # Keep False so you can monitor the login flow
         args=["--disable-blink-features=AutomationControlled"],
     )
   except Exception as e:
@@ -335,7 +349,7 @@ def scrape_classroom():
     }""")
 
     # Parse Data 
-    # assignments = parse(raw)
+    assignments = parse(raw)
 
     if not assignments:
       assignments = [{
@@ -368,5 +382,5 @@ def scrape_classroom():
 
 
 if __name__ == "__main__":
-  #scrape_classroom() - ENABLE TO RUN SCRAPER
-  parse(classroom_example.test2)  # For testing and debugging:
+  scrape_classroom()
+

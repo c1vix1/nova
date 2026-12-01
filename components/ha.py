@@ -1,22 +1,115 @@
+import json
 import os
-from homeassistant_api import AsyncClient
-import asyncio
+from pathlib import Path
+
 from dotenv import load_dotenv
+from homeassistant_api import Client
 
-load_dotenv(dotenv_path="../.env")
+load_dotenv()
 
-api_token = os.getenv("HA_TOKEN")
-api_url = os.getenv("HA_URL")
-fan_id = os.getenv("FAN_HA_ID")
+HA_TOKEN = os.getenv("HA_TOKEN")
+HA_URL = os.getenv("HA_URL")
+ENTITY_FILE = Path(__file__).resolve().parent.parent / "entityused.json"
 
-async def haevent(domain,service,entity):
-    async with AsyncClient(
-        api_url,
-        api_token,
-    ) as client:
-        await client.trigger_service(domain, service, entity_id=entity)
 
-asyncio.run(haevent("switch","toggle","switch.plug_2"))
+def _api_url(url):
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if not url.endswith("/api"):
+        url = url + "/api"
+    return url
 
-def dysonFan(service):
-    asyncio.run(haevent("fan",service,fan_id))
+
+def get_client():
+    if not HA_TOKEN or not HA_URL:
+        raise RuntimeError("HA_TOKEN or HA_URL is not set in .env")
+    return Client(_api_url(HA_URL), HA_TOKEN)
+
+
+def load_entities():
+    try:
+        with open(ENTITY_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def list_entities():
+    with get_client() as client:
+        return client.get_entities()
+
+
+def get_flat_entities():
+    """Return a flat dict of entity_id -> Entity across all groups."""
+    out = {}
+    try:
+        groups = list_entities()
+    except Exception:
+        return out
+    for group in (groups or {}).values():
+        ents = getattr(group, "entities", None) or {}
+        for eid, ent in ents.items():
+            out[eid] = ent
+    return out
+
+
+def get_entity(entity_id):
+    with get_client() as client:
+        return client.get_entity(entity_id=entity_id)
+
+
+def get_state(entity_id):
+    with get_client() as client:
+        entity = client.get_entity(entity_id=entity_id)
+        return entity.state if entity is not None else None
+
+
+def trigger(domain, service, entity_id=None, data=None):
+    data = data or {}
+    with get_client() as client:
+        if entity_id:
+            client.trigger_service(domain, service, entity_id=entity_id, **data)
+        else:
+            client.trigger_service(domain, service, **data)
+    return True
+
+
+def toggle(entity_id):
+    domain = entity_id.split(".", 1)[0]
+    return trigger(domain, "toggle", entity_id=entity_id)
+
+
+def turn_on(entity_id):
+    domain = entity_id.split(".", 1)[0]
+    return trigger(domain, "turn_on", entity_id=entity_id)
+
+
+def turn_off(entity_id):
+    domain = entity_id.split(".", 1)[0]
+    return trigger(domain, "turn_off", entity_id=entity_id)
+
+
+def fan(service, entity_id=None):
+    eid = entity_id or load_entities().get("fan_entity")
+    if not eid:
+        raise RuntimeError("fan_entity not configured")
+    domain = eid.split(".", 1)[0]
+    return trigger(domain, service, entity_id=eid)
+
+
+def light(service, entity_id=None):
+    eid = entity_id or load_entities().get("light_entity")
+    if not eid:
+        raise RuntimeError("light_entity not configured")
+    domain = eid.split(".", 1)[0]
+    return trigger(domain, service, entity_id=eid)
+
+
+if __name__ == "__main__":
+    print("HA entities:", load_entities())
+    try:
+        with get_client() as c:
+            print("HA running:", c.check_api_running())
+    except Exception as e:
+        print("HA error:", e)

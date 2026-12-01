@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="mb-4">Dashboard</h1>
+<div class="row g-3">
+  <div class="col-md-4">
+    <div class="card p-3">
+      <h5>Tasks</h5>
+      <p class="display-6 mb-1">{{ summary.pending }}</p>
+      <small class="text-secondary">pending ({{ summary.overdue }} overdue, {{ summary.due_today }} due today)</small>
+      <div class="mt-2"><a href="/tasks" class="btn btn-sm btn-outline-info">Manage</a></div>
+    </div>
+  </div>
+  <div class="col-md-4">
+    <div class="card p-3">
+      <h5>Calendar</h5>
+      <p class="display-6 mb-1">{{ events|length }}</p>
+      <small class="text-secondary">upcoming events (7 days)</small>
+      <div class="mt-2"><a href="/calendar" class="btn btn-sm btn-outline-info">View</a></div>
+    </div>
+  </div>
+  <div class="col-md-4">
+    <div class="card p-3">
+      <h5>Home Assistant</h5>
+      <p class="display-6 mb-1">{{ ha_ok }}</p>
+      <small class="text-secondary">connection status</small>
+      <div class="mt-2"><a href="/homeassistant" class="btn btn-sm btn-outline-info">Control</a></div>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3 mt-3">
+  <div class="col-md-6">
+    <div class="card p-3">
+      <h5>Due Today</h5>
+      {% if due_today %}
+        <ul class="list-group list-group-flush">
+          {% for t in due_today %}
+            <li class="list-group-item bg-transparent text-light">{{ t.title }} <span class="text-secondary small">({{ t.due_time or 'all day' }})</span></li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="text-secondary mb-0">Nothing due today.</p>
+      {% endif %}
+    </div>
+  </div>
+  <div class="col-md-6">
+    <div class="card p-3">
+      <h5>Upcoming Events</h5>
+      {% if events %}
+        <ul class="list-group list-group-flush">
+          {% for e in events[:5] %}
+            <li class="list-group-item bg-transparent text-light">{{ e.start }} — {{ e.summary }}</li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="text-secondary mb-0">No upcoming events.</p>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
