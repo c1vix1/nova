@@ -11,6 +11,6 @@ def init():
 
 if __name__ == "__main__":
     init()
-    from gui import NovaApp
-    print("Starting Nova native GUI...")
-    NovaApp().mainloop()
+    from gui import main as run_gui
+    print("Starting Nova Qt GUI...")
+    run_gui()

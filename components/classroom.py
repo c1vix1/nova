@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 import threading
 import time
 from dotenv import load_dotenv
@@ -15,15 +16,34 @@ load_dotenv()
 FEED_FILE = "task_manager_feed.json"
 USER_DATA_DIR = "./.playwright_profile" 
 
-# Your student credentials
-STUDENT_EMAIL = os.getenv("CLASSROOM_EMAIL")
-STUDENT_PASSWORD = keyring.get_password("component.classroom", "email")
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Validate environment variables before running
-if not STUDENT_EMAIL or not STUDENT_PASSWORD:
-  raise ValueError(
-      "[Classroom Component] CRITICAL ERROR: CLASSROOM_EMAIL is not set in your .env file/or CLASSROOM_PASSWOR is not set in your Python keyring!"
-  )
+
+def _load_classroom_credentials():
+    email = None
+    password = None
+    # settings.json (preferred)
+    try:
+        with open(os.path.join(BASE_DIR, "settings.json"), "r", encoding="utf-8") as f:
+            s = json.load(f)
+        email = s.get("classroom_email")
+    except Exception:
+        pass
+    # .env fallback
+    if not email:
+        email = os.getenv("CLASSROOM_EMAIL")
+    # keyring: try username=email, then legacy "email"
+    try:
+        if email:
+            password = keyring.get_password("component.classroom", email)
+        if not password:
+            password = keyring.get_password("component.classroom", "email")
+    except Exception:
+        password = None
+    return email, password
+
+
+STUDENT_EMAIL, STUDENT_PASSWORD = _load_classroom_credentials()
 
 # Load json files
 with open("./components/classes.json", "r", encoding="utf-8") as file:
@@ -194,6 +214,13 @@ def parse(raw):
 
 
 def scrape_classroom():
+  global STUDENT_EMAIL, STUDENT_PASSWORD
+  STUDENT_EMAIL, STUDENT_PASSWORD = _load_classroom_credentials()
+  if not STUDENT_EMAIL or not STUDENT_PASSWORD:
+    raise ValueError(
+        "[Classroom Component] CRITICAL ERROR: Classroom email/password not configured. "
+        "Set them in the Settings tab."
+    )
   print("[Nova Classroom] Starting browser for Austin ISD Classroom...")
   p = sync_playwright().start()
   try:
@@ -350,6 +377,51 @@ def scrape_classroom():
 
     # Parse Data 
     assignments = parse(raw)
+
+    # Sync classroom assignments into the task manager (priority 3)
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from taskmgr.manager import manager as _task_manager
+
+        def _to_int(v, default=1):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return default
+
+        for a in assignments or []:
+            if not isinstance(a, dict):
+                continue
+            if a.get("type") == "none":
+                continue
+            name = (a.get("name") or "Classroom assignment").strip()
+            class_name = a.get("class", "") or ""
+            title = name if not class_name else f"{name} ({class_name})"
+            desc = f"Class: {class_name}"
+            year = _to_int(a.get("year"), dt.date.today().year)
+            month = _to_int(a.get("month"), 1)
+            day = _to_int(a.get("day"), 1)
+            due_date = f"{year:04d}-{month:02d}-{day:02d}"
+            hour = _to_int(a.get("hour"), 11)
+            minute = _to_int(a.get("minute"), 59)
+            period = (a.get("period") or "pm").upper()
+            due_time = f"{hour}:{minute:02d} {period}"
+            # Skip duplicates
+            existing = [
+                t for t in _task_manager.list()
+                if t.title == title and t.due_date == due_date
+            ]
+            if existing:
+                continue
+            _task_manager.add(
+                title=title,
+                description=desc,
+                due_date=due_date,
+                due_time=due_time,
+                priority=3,
+            )
+    except Exception as e:
+        print(f"[Nova Classroom] Task sync error: {e}")
 
     if not assignments:
       assignments = [{
