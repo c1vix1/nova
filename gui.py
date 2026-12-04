@@ -1,38 +1,79 @@
+"""Nova GUI backend API.
+
+``gui.py`` no longer contains any UI code.  It exposes a single live ``state``
+object plus plain functions for every piece of data a UI needs.  Build your
+NiceGUI (or Qt, or web) front-end on top of this module.
+
+Live state
+----------
+``state`` is a :class:`NovaState` dataclass.  Read it directly, or call
+``get_state()`` for a plain-dict snapshot.
+
+    state.settings                 dict   persisted settings
+    state.tasks                    list   all tasks (Task objects)
+    state.task_summary             dict   total/pending/done/overdue/due_today
+    state.due_today                list   pending tasks due today
+    state.overdue                  list   pending tasks past their due date
+    state.calendar_events          list   Google Calendar event dicts
+    state.calendar_error           str    last calendar error (or None)
+    state.ha_entities              dict   entity_id -> entity dict
+    state.ha_connected             bool   Home Assistant reachable
+    state.ha_error                 str    last HA error (or None)
+    state.classroom_assignments    list   normalised classroom assignments
+    state.classroom_last_updated   str    timestamp from the feed file
+    state.classroom_status         str    idle | running | done | error
+    state.classroom_error          str    last scrape error (or None)
+    state.serial_ports             list   available serial port names
+    state.component_status         dict   result of components_status()
+
+Typical UI flow
+---------------
+    import gui
+
+    gui.init()                  # DB + local caches, no network
+    gui.refresh_all()           # tasks + calendar + HA + classroom feed
+
+    gui.add_task("Essay", due_date="2026-12-05", due_time="11:59 PM")
+    gui.complete_task(task_id)
+    gui.run_classroom_scraper() # background thread
+    gui.save_settings(accent="Green", gui_scale=1.25)
+
+Every refresh function is safe to call repeatedly and never raises for
+network failures; errors are stored in the matching ``*_error`` variable.
+"""
+
+from __future__ import annotations
+
 import json
 import os
 import sys
 import threading
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from typing import Any
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# ---------------------------------------------------------------------------
+# Paths and constants
+# ---------------------------------------------------------------------------
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
 
-from PySide6.QtCore import Qt, QDate, QThread, Signal
-from PySide6.QtWidgets import (
-    QApplication,
-    QMainWindow,
-    QWidget,
-    QVBoxLayout,
-    QHBoxLayout,
-    QTabWidget,
-    QLabel,
-    QPushButton,
-    QLineEdit,
-    QTextEdit,
-    QComboBox,
-    QDateEdit,
-    QScrollArea,
-    QFrame,
-    QStackedWidget,
-    QMessageBox,
-    QSizePolicy,
-)
-
-from taskmgr.manager import manager as task_manager
-from components import ha, calender, components_status
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = PROJECT_DIR
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-DEFAULT_SETTINGS = {"esp_port": "", "gui_scale": 1.0, "accent": "Blue", "theme": "dark"}
-ACCENT_COLORS = {
+FEED_FILE = os.path.join(BASE_DIR, "task_manager_feed.json")
+
+CLASSROOM_SERVICE = "component.classroom"
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "esp_port": "",
+    "gui_scale": 1.0,
+    "accent": "Blue",
+    "theme": "dark",
+    "classroom_email": "",
+}
+
+ACCENT_COLORS: dict[str, str] = {
     "Blue": "#2563eb",
     "Green": "#16a34a",
     "Purple": "#7c3aed",
@@ -40,676 +81,828 @@ ACCENT_COLORS = {
     "Red": "#dc2626",
 }
 
+SCALE_OPTIONS = (0.8, 1.0, 1.25, 1.5, 2.0)
 
-def load_settings():
+# Descriptions of everything in ``state`` (handy for building a UI).
+VARIABLES: dict[str, str] = {
+    "settings": "Persisted settings (see SETTINGS_KEYS).",
+    "tasks": "All tasks as Task objects, sorted by due date/time.",
+    "task_summary": "Counts: total, pending, done, overdue, due_today.",
+    "due_today": "Pending tasks whose due_date is today.",
+    "overdue": "Pending tasks whose due_date is before today.",
+    "calendar_events": "Upcoming Google Calendar events (list of dicts).",
+    "calendar_error": "Last calendar error message, or None.",
+    "ha_entities": "Home Assistant entities keyed by entity_id.",
+    "ha_connected": "True when Home Assistant responded to a check.",
+    "ha_error": "Last Home Assistant error message, or None.",
+    "classroom_assignments": "Assignments from task_manager_feed.json.",
+    "classroom_last_updated": "Timestamp from the classroom feed.",
+    "classroom_status": "idle | running | done | error.",
+    "classroom_error": "Last classroom scraper error, or None.",
+    "serial_ports": "Serial ports currently available.",
+    "component_status": "Result of components.components_status().",
+}
+
+SETTINGS_KEYS: dict[str, str] = {
+    "esp_port": "Selected ESP32 serial port (e.g. COM3).",
+    "gui_scale": "UI scale factor (0.8 - 2.0).",
+    "accent": "Accent colour name (key of ACCENT_COLORS).",
+    "theme": "dark or light.",
+    "classroom_email": "Google Classroom account email.",
+}
+
+# ---------------------------------------------------------------------------
+# Imports from the rest of Nova
+# ---------------------------------------------------------------------------
+import dbmgr  # noqa: E402
+from taskmgr.manager import manager as _tasks  # noqa: E402
+from taskmgr.task import Task  # noqa: E402
+
+_state_lock = threading.RLock()
+
+
+# ---------------------------------------------------------------------------
+# Live state
+# ---------------------------------------------------------------------------
+@dataclass
+class NovaState:
+    settings: dict = field(default_factory=dict)
+    tasks: list = field(default_factory=list)
+    task_summary: dict = field(default_factory=dict)
+    due_today: list = field(default_factory=list)
+    overdue: list = field(default_factory=list)
+    calendar_events: list = field(default_factory=list)
+    calendar_error: str | None = None
+    ha_entities: dict = field(default_factory=dict)
+    ha_connected: bool = False
+    ha_error: str | None = None
+    classroom_assignments: list = field(default_factory=list)
+    classroom_last_updated: str | None = None
+    classroom_status: str = "idle"
+    classroom_error: str | None = None
+    serial_ports: list = field(default_factory=list)
+    component_status: dict = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+def load_settings() -> dict:
+    """Read settings.json and merge it over DEFAULT_SETTINGS."""
+    data: dict = {}
     try:
-        if os.path.exists(SETTINGS_FILE):
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            merged = dict(DEFAULT_SETTINGS)
-            merged.update(data or {})
-            return merged
-    except Exception:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except FileNotFoundError:
         pass
-    return dict(DEFAULT_SETTINGS)
+    except Exception as exc:  # malformed JSON, permissions, ...
+        print(f"[Nova] Settings load error: {exc}")
+    merged = dict(DEFAULT_SETTINGS)
+    merged.update(data)
+    return merged
 
 
-def save_settings(settings):
+state = NovaState(settings=load_settings())
+
+
+def save_settings(settings: dict | None = None, **changes) -> dict:
+    """Merge ``settings``/``changes`` into settings.json and return the result."""
+    merged = load_settings()
+    if settings:
+        merged.update(settings)
+    merged.update(changes)
     try:
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(settings, f, indent=2)
-    except Exception as e:
-        print("Settings save error:", e)
+            json.dump(merged, f, indent=2)
+    except Exception as exc:
+        print(f"[Nova] Settings save error: {exc}")
+    with _state_lock:
+        state.settings = merged
+    return merged
 
 
-class Worker(QThread):
-    finished = Signal(object)
+def get_setting(key: str, default=None):
+    """Return one setting from disk."""
+    return load_settings().get(key, default)
 
-    def __init__(self, func):
-        super().__init__()
-        self.func = func
 
-    def run(self):
+def update_accent(colour: str) -> str:
+    """Save an accent colour name and return its hex value."""
+    if colour not in ACCENT_COLORS:
+        raise ValueError(f"Unknown accent colour: {colour!r}")
+    save_settings(accent=colour)
+    return ACCENT_COLORS[colour]
+
+
+def accent_color(colour: str | None = None) -> str:
+    """Return the hex value for ``colour`` (or for the saved accent)."""
+    name = colour or get_setting("accent", "Blue")
+    return ACCENT_COLORS.get(name, ACCENT_COLORS["Blue"])
+
+
+def update_scale(value) -> float:
+    """Save a clamped UI scale factor."""
+    factor = float(value)
+    factor = max(0.5, min(3.0, factor))
+    save_settings(gui_scale=factor)
+    return factor
+
+
+def update_esp_port(port: str) -> str:
+    """Save the selected ESP32 serial port."""
+    port = (port or "").strip()
+    save_settings(esp_port=port)
+    return port
+
+
+def update_classroom_email(email: str) -> str:
+    """Save the Classroom email (password stays in the OS keyring)."""
+    email = (email or "").strip()
+    save_settings(classroom_email=email)
+    return email
+
+
+def save_classroom_credentials(email: str, password: str | None = None) -> str:
+    """Save the Classroom email and (optionally) store its password in keyring."""
+    email = update_classroom_email(email)
+    if password:
         try:
-            self.func()
-            self.finished.emit(None)
-        except Exception as e:
-            self.finished.emit(e)
+            import keyring
+
+            keyring.set_password(CLASSROOM_SERVICE, email, password)
+        except Exception as exc:
+            raise RuntimeError(f"Could not store password in keyring: {exc}") from exc
+    return email
 
 
-class NovaWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Nova Server")
-        self.resize(1200, 800)
+def get_classroom_credentials() -> tuple[str | None, str | None]:
+    """Return (email, password) using settings.json + the OS keyring."""
+    email = get_setting("classroom_email") or os.getenv("CLASSROOM_EMAIL")
+    password = None
+    try:
+        import keyring
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QHBoxLayout(central)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        # Sidebar
-        self.sidebar = QFrame()
-        self.sidebar.setObjectName("sidebar")
-        self.sidebar.setFixedWidth(200)
-        sidebar_layout = QVBoxLayout(self.sidebar)
-        sidebar_layout.setContentsMargins(12, 16, 12, 16)
-        sidebar_layout.setSpacing(6)
-
-        title_lbl = QLabel("Nova")
-        title_lbl.setObjectName("appTitle")
-        sidebar_layout.addWidget(title_lbl)
-
-        self.stack = QStackedWidget()
-        self.pages = []
-        self.sidebar_buttons = []
-        page_defs = [
-            ("Dashboard", self._build_dashboard),
-            ("Tasks", self._build_tasks),
-            ("Calendar", self._build_calendar),
-            ("Home Assistant", self._build_ha),
-            ("Classroom", self._build_classroom),
-            ("Settings", self._build_settings),
-        ]
-        for name, builder in page_defs:
-            page = builder()
-            self.pages.append(page)
-            self.stack.addWidget(page)
-            btn = QPushButton(name)
-            btn.setObjectName("navButton")
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda checked, i=len(self.pages)-1: self.switch_page(i))
-            sidebar_layout.addWidget(btn)
-            self.sidebar_buttons.append(btn)
-
-        sidebar_layout.addStretch()
-        self.sidebar_buttons[0].setChecked(True)
-
-        layout.addWidget(self.sidebar)
-        layout.addWidget(self.stack, 1)
-
-        self.refresh_all()
-
-    # ---------- Dashboard ----------
-    def _build_dashboard(self):
-        w = QWidget()
-        v = QVBoxLayout(w)
-        # Summary cards at top
-        top = QHBoxLayout()
-        self.dash_tasks_lbl = QLabel("Tasks: -")
-        self.dash_cal_lbl = QLabel("Calendar: -")
-        self.dash_ha_lbl = QLabel("Home Assistant: -")
-        for lbl in (self.dash_tasks_lbl, self.dash_cal_lbl, self.dash_ha_lbl):
-            lbl.setStyleSheet("font-size: 16px; font-weight: bold;")
-            top.addWidget(lbl)
-        top.addStretch()
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(self.refresh_all)
-        top.addWidget(refresh_btn)
-        v.addLayout(top)
-
-        # Colored boxes below
-        mid = QHBoxLayout()
-        self.dash_due_area = self._scroll_area()
-        self.dash_events_area = self._scroll_area()
-        self.dash_due_area.widget().setStyleSheet(
-            "background-color: rgba(37, 99, 235, 0.25); border-radius: 12px; padding: 10px;"
-        )
-        self.dash_events_area.widget().setStyleSheet(
-            "background-color: rgba(37, 99, 235, 0.25); border-radius: 12px; padding: 10px;"
-        )
-        mid.addWidget(self.dash_due_area)
-        mid.addWidget(self.dash_events_area)
-        v.addLayout(mid)
-        return w
-
-    def refresh_dashboard(self):
-        try:
-            s = task_manager.summary()
-            self.dash_tasks_lbl.setText(
-                f"Tasks: {s['pending']} pending ({s['overdue']} overdue, {s['due_today']} today)"
-            )
-        except Exception as e:
-            self.dash_tasks_lbl.setText(f"Tasks error: {e}")
-        # due today
-        container = self.dash_due_area.widget()
-        self._clear_layout(container.layout())
-        try:
-            items = task_manager.due_today()
-            if not items:
-                container.layout().addWidget(QLabel("Nothing due today."))
-            for t in items:
-                container.layout().addWidget(QLabel(f"{t.title}  ({t.due_time or 'all day'})"))
-        except Exception as e:
-            container.layout().addWidget(QLabel(str(e)))
-        # events
-        container2 = self.dash_events_area.widget()
-        self._clear_layout(container2.layout())
-        try:
-            events = calender.upcoming_events(days=7)
-            self.dash_cal_lbl.setText(f"Calendar: {len(events)} upcoming")
-            if not events:
-                container2.layout().addWidget(QLabel("No upcoming events."))
-            for e in events[:10]:
-                container2.layout().addWidget(QLabel(f"{e['start']} — {e['summary']}"))
-        except Exception as e:
-            self.dash_cal_lbl.setText("Calendar: not configured")
-            container2.layout().addWidget(QLabel(str(e)))
-        # HA
-        try:
-            with ha.get_client() as c:
-                running = c.check_api_running()
-            self.dash_ha_lbl.setText(f"Home Assistant: {'connected' if running else 'down'}")
-        except Exception:
-            self.dash_ha_lbl.setText("Home Assistant: not configured")
-
-    # ---------- Tasks ----------
-    def _build_tasks(self):
-        w = QWidget()
-        v = QVBoxLayout(w)
-        form = QHBoxLayout()
-        self.task_title_entry = QLineEdit()
-        self.task_title_entry.setPlaceholderText("Title")
-        form.addWidget(self.task_title_entry)
-        self.task_date_edit = QDateEdit()
-        self.task_date_edit.setCalendarPopup(True)
-        self.task_date_edit.setDate(QDate.currentDate())
-        self.task_date_edit.setDisplayFormat("yyyy-MM-dd")
-        form.addWidget(self.task_date_edit)
-        self.task_time_entry = QLineEdit()
-        self.task_time_entry.setPlaceholderText("Due time (HH:MM AM/PM)")
-        form.addWidget(self.task_time_entry)
-        self.task_priority_combo = QComboBox()
-        self.task_priority_combo.addItems(["0", "1", "2", "3"])
-        self.task_priority_combo.setCurrentText("0")
-        form.addWidget(self.task_priority_combo)
-        add_btn = QPushButton("Add Task")
-        add_btn.clicked.connect(self.add_task)
-        form.addWidget(add_btn)
-        v.addLayout(form)
-
-        self.task_desc_entry = QTextEdit()
-        self.task_desc_entry.setPlaceholderText("Description (optional)")
-        self.task_desc_entry.setFixedHeight(60)
-        v.addWidget(self.task_desc_entry)
-
-        btnrow = QHBoxLayout()
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(self.refresh_tasks)
-        btnrow.addWidget(refresh_btn)
-        clear_btn = QPushButton("Clear Completed")
-        clear_btn.clicked.connect(self.clear_completed)
-        btnrow.addStretch()
-        btnrow.addWidget(clear_btn)
-        v.addLayout(btnrow)
-
-        self.tasks_scroll = self._scroll_area()
-        v.addWidget(self.tasks_scroll)
-        return w
-
-    def add_task(self):
-        title = self.task_title_entry.text().strip()
-        if not title:
-            QMessageBox.warning(self, "Nova", "Title is required")
-            return
-        desc = self.task_desc_entry.toPlainText().strip()
-        due_date = self.task_date_edit.date().toString("yyyy-MM-dd")
-        task_manager.add(
-            title=title,
-            description=desc,
-            due_date=due_date,
-            due_time=self.task_time_entry.text().strip(),
-            priority=self.task_priority_combo.currentText(),
-        )
-        self.task_title_entry.clear()
-        self.task_time_entry.clear()
-        self.task_desc_entry.clear()
-        self.refresh_tasks()
-        self.refresh_dashboard()
-
-    def refresh_tasks(self):
-        container = self.tasks_scroll.widget()
-        self._clear_layout(container.layout())
-        try:
-            tasks = task_manager.list()
-        except Exception as e:
-            container.layout().addWidget(QLabel(str(e)))
-            return
-        if not tasks:
-            container.layout().addWidget(QLabel("No tasks yet."))
-            return
-        for t in tasks:
-            row = QFrame()
-            row.setFrameShape(QFrame.StyledPanel)
-            rl = QHBoxLayout(row)
-            status_text = "\u2705" if t.status == "done" else "\u23F3"
-            status_lbl = QLabel(status_text)
-            status_lbl.setStyleSheet("font-size: 18px;")
-            rl.addWidget(status_lbl)
-            info = f"{t.title}"
-            if t.description:
-                info += f"\n{t.description}"
-            info += f"\nDue: {t.due_date or '-'} {t.due_time or ''}  |  Priority: {t.priority}"
-            info_lbl = QLabel(info)
-            info_lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-            rl.addWidget(info_lbl, 1)
-            if t.status != "done":
-                done_btn = QPushButton("Done")
-                done_btn.clicked.connect(lambda checked, tid=t.id: self._complete_task(tid))
-                rl.addWidget(done_btn)
-            else:
-                reopen_btn = QPushButton("Reopen")
-                reopen_btn.clicked.connect(lambda checked, tid=t.id: self._reopen_task(tid))
-                rl.addWidget(reopen_btn)
-            del_btn = QPushButton("Delete")
-            del_btn.clicked.connect(lambda checked, tid=t.id: self._delete_task(tid))
-            rl.addWidget(del_btn)
-            container.layout().addWidget(row)
-
-    def _complete_task(self, tid):
-        task_manager.complete(tid)
-        self.refresh_tasks()
-        self.refresh_dashboard()
-
-    def _reopen_task(self, tid):
-        task_manager.reopen(tid)
-        self.refresh_tasks()
-        self.refresh_dashboard()
-
-    def _delete_task(self, tid):
-        task_manager.delete(tid)
-        self.refresh_tasks()
-        self.refresh_dashboard()
-
-    def clear_completed(self):
-        n = task_manager.clear_completed()
-        QMessageBox.information(self, "Nova", f"Cleared {n} completed tasks")
-        self.refresh_tasks()
-        self.refresh_dashboard()
-
-    # ---------- Calendar ----------
-    def _build_calendar(self):
-        w = QWidget()
-        v = QVBoxLayout(w)
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Upcoming events (next 7 days)"))
-        top.addStretch()
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(self.refresh_calendar)
-        top.addWidget(refresh_btn)
-        v.addLayout(top)
-        self.cal_status = QLabel("")
-        v.addWidget(self.cal_status)
-        self.cal_scroll = self._scroll_area()
-        v.addWidget(self.cal_scroll)
-        return w
-
-    def refresh_calendar(self):
-        container = self.cal_scroll.widget()
-        self._clear_layout(container.layout())
-        try:
-            events = calender.upcoming_events(days=7)
-            self.cal_status.setText(f"{len(events)} events")
-            self.cal_status.setStyleSheet("color: #22c55e;")
-            if not events:
-                container.layout().addWidget(QLabel("No events (or calendar not configured)."))
-                return
-            for e in events:
-                container.layout().addWidget(
-                    QLabel(f"{e['start']}  →  {e['end']}\n{e['summary']}  {('('+e['location']+')') if e.get('location') else ''}")
-                )
-        except Exception as e:
-            self.cal_status.setText(str(e))
-            self.cal_status.setStyleSheet("color: #ef4444;")
-            container.layout().addWidget(QLabel(str(e)))
-
-    # ---------- Home Assistant ----------
-    def _build_ha(self):
-        w = QWidget()
-        v = QVBoxLayout(w)
-        top = QHBoxLayout()
-        self.ha_status = QLabel("Home Assistant: -")
-        self.ha_status.setStyleSheet("font-size: 16px; font-weight: bold;")
-        top.addWidget(self.ha_status)
-        top.addStretch()
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(self.refresh_ha)
-        top.addWidget(refresh_btn)
-        v.addLayout(top)
-        self.ha_config_box = QTextEdit()
-        self.ha_config_box.setFixedHeight(90)
-        v.addWidget(self.ha_config_box)
-        self.ha_scroll = self._scroll_area()
-        v.addWidget(self.ha_scroll)
-        return w
-
-    def refresh_ha(self):
-        container = self.ha_scroll.widget()
-        self._clear_layout(container.layout())
-        try:
-            with ha.get_client() as c:
-                running = c.check_api_running()
-            self.ha_status.setText(f"Home Assistant: {'connected' if running else 'down'}")
-            self.ha_status.setStyleSheet("color: #22c55e;")
-        except Exception as e:
-            self.ha_status.setText(f"Home Assistant: {e}")
-            self.ha_status.setStyleSheet("color: #ef4444;")
-        try:
-            cfg = ha.load_entities()
-            self.ha_config_box.setPlainText(str(cfg))
-        except Exception as e:
-            self.ha_config_box.setPlainText(str(e))
-        try:
-            entities = ha.get_flat_entities()
-            if not entities:
-                container.layout().addWidget(QLabel("No entities (or not connected)."))
-                return
-            for eid, ent in list(entities.items())[:200]:
-                row = QFrame()
-                rl = QHBoxLayout(row)
-                rl.addWidget(QLabel(f"{eid}  =  {getattr(ent, 'state', '-')}"))
-                toggle_btn = QPushButton("Toggle")
-                toggle_btn.clicked.connect(lambda checked, e=eid: self._toggle_ha(e))
-                rl.addWidget(toggle_btn)
-                container.layout().addWidget(row)
-        except Exception as e:
-            container.layout().addWidget(QLabel(str(e)))
-
-    def _toggle_ha(self, eid):
-        try:
-            ha.toggle(eid)
-        except Exception as e:
-            QMessageBox.warning(self, "Nova", str(e))
-        self.refresh_ha()
-
-    # ---------- Classroom ----------
-    def _build_classroom(self):
-        w = QWidget()
-        v = QVBoxLayout(w)
-        top = QHBoxLayout()
-        self.classroom_status = QLabel("Classroom: idle")
-        self.classroom_status.setStyleSheet("font-size: 16px; font-weight: bold;")
-        top.addWidget(self.classroom_status)
-        top.addStretch()
-        run_btn = QPushButton("Run Scraper")
-        run_btn.clicked.connect(self.run_classroom_scraper)
-        top.addWidget(run_btn)
-        refresh_btn = QPushButton("Refresh Feed")
-        refresh_btn.clicked.connect(self.refresh_classroom)
-        top.addWidget(refresh_btn)
-        v.addLayout(top)
-        self.classroom_scroll = self._scroll_area()
-        v.addWidget(self.classroom_scroll)
-        return w
-
-    def run_classroom_scraper(self):
-        from components import classroom
-
-        if classroom is None:
-            self.classroom_status.setText("Classroom module unavailable")
-            self.classroom_status.setStyleSheet("color: #ef4444;")
-            return
-        self.classroom_status.setText("Classroom: running...")
-        self.classroom_status.setStyleSheet("color: #f59e0b;")
-
-        def work():
-            classroom.scrape_classroom()
-
-        def done(err):
-            if err is None:
-                self.classroom_status.setText("Classroom: done")
-                self.classroom_status.setStyleSheet("color: #22c55e;")
-            else:
-                self.classroom_status.setText(f"Classroom error: {err}")
-                self.classroom_status.setStyleSheet("color: #ef4444;")
-            self.refresh_classroom()
-            self.refresh_tasks()
-            self.refresh_dashboard()
-
-        worker = Worker(work)
-        worker.finished.connect(done)
-        worker.start()
-        self._classroom_worker = worker
-
-    def refresh_classroom(self):
-        container = self.classroom_scroll.widget()
-        self._clear_layout(container.layout())
-        import json, os
-
-        candidates = [
-            os.path.join(os.getcwd(), "task_manager_feed.json"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "task_manager_feed.json"),
-        ]
-        data = None
-        for p in candidates:
-            if os.path.exists(p):
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    break
-                except Exception:
-                    pass
-        if not data:
-            container.layout().addWidget(QLabel("No feed yet. Run scraper."))
-            return
-        container.layout().addWidget(QLabel(f"Last updated: {data.get('last_updated', '?')}"))
-        assignments = data.get("assignments", [])
-        if not assignments:
-            container.layout().addWidget(QLabel("No assignments."))
-            return
-        for a in assignments:
-            text = (
-                f"{a.get('name', '?')}  —  {a.get('class', '?')}\n"
-                f"  {a.get('dateType', '?')}: {a.get('month', '?')}/{a.get('day', '?')}/{a.get('year', '?')} "
-                f"{a.get('hour', '?')}:{str(a.get('minute', '?')).zfill(2)} {a.get('period', '')}"
-            )
-            container.layout().addWidget(QLabel(text))
-
-    # ---------- Settings ----------
-    def _build_settings(self):
-        w = QWidget()
-        v = QVBoxLayout(w)
-        self.settings = load_settings()
-
-        # ESP32 port
-        port_group = QFrame()
-        port_group.setFrameShape(QFrame.StyledPanel)
-        pl = QVBoxLayout(port_group)
-        pl.addWidget(QLabel("ESP32 Serial Port"))
-        port_row = QHBoxLayout()
-        self.port_combo = QComboBox()
-        port_row.addWidget(self.port_combo, 1)
-        refresh_ports_btn = QPushButton("Refresh Ports")
-        refresh_ports_btn.clicked.connect(self.refresh_ports)
-        port_row.addWidget(refresh_ports_btn)
-        pl.addLayout(port_row)
-        self.port_status = QLabel("")
-        pl.addWidget(self.port_status)
-        v.addWidget(port_group)
-
-        # GUI scale
-        scale_group = QFrame()
-        scale_group.setFrameShape(QFrame.StyledPanel)
-        sl = QVBoxLayout(scale_group)
-        sl.addWidget(QLabel("GUI Scale"))
-        self.scale_combo = QComboBox()
-        self.scale_combo.addItems(["0.8", "1.0", "1.25", "1.5", "2.0"])
-        self.scale_combo.setCurrentText(str(self.settings.get("gui_scale", 1.0)))
-        sl.addWidget(self.scale_combo)
-        v.addWidget(scale_group)
-
-        # Accent color
-        accent_group = QFrame()
-        accent_group.setFrameShape(QFrame.StyledPanel)
-        al = QVBoxLayout(accent_group)
-        al.addWidget(QLabel("Accent Color"))
-        self.accent_combo = QComboBox()
-        self.accent_combo.addItems(list(ACCENT_COLORS.keys()))
-        self.accent_combo.setCurrentText(self.settings.get("accent", "Blue"))
-        al.addWidget(self.accent_combo)
-        v.addWidget(accent_group)
-
-        # Classroom credentials
-        classroom_group = QFrame()
-        classroom_group.setFrameShape(QFrame.StyledPanel)
-        cl = QVBoxLayout(classroom_group)
-        cl.addWidget(QLabel("Google Classroom Credentials"))
-        self.classroom_email_entry = QLineEdit()
-        self.classroom_email_entry.setPlaceholderText("Classroom email")
-        self.classroom_email_entry.setText(self.settings.get("classroom_email", ""))
-        cl.addWidget(self.classroom_email_entry)
-        self.classroom_password_entry = QLineEdit()
-        self.classroom_password_entry.setPlaceholderText("Classroom password")
-        self.classroom_password_entry.setEchoMode(QLineEdit.Password)
-        cl.addWidget(self.classroom_password_entry)
-        v.addWidget(classroom_group)
-
-        save_btn = QPushButton("Save Settings")
-        save_btn.clicked.connect(self.save_settings_ui)
-        v.addWidget(save_btn)
-        self.settings_status = QLabel("")
-        v.addWidget(self.settings_status)
-
-        v.addStretch()
-        self.refresh_ports()
-        # set current port
-        idx = self.port_combo.findText(self.settings.get("esp_port", ""))
-        if idx >= 0:
-            self.port_combo.setCurrentIndex(idx)
-        return w
-
-    def refresh_ports(self):
-        self.port_combo.clear()
-        try:
-            import serial.tools.list_ports
-
-            ports = [p.device for p in serial.tools.list_ports.comports()]
-        except Exception as e:
-            ports = []
-            self.port_status.setText(f"pyserial unavailable: {e}")
-        if not ports:
-            self.port_combo.addItem("(none)")
-            self.port_status.setText("No serial ports found.")
-        else:
-            self.port_combo.addItems(ports)
-            self.port_status.setText(f"{len(ports)} port(s) found.")
-
-    def save_settings_ui(self):
-        self.settings["esp_port"] = self.port_combo.currentText()
-        try:
-            self.settings["gui_scale"] = float(self.scale_combo.currentText())
-        except ValueError:
-            self.settings["gui_scale"] = 1.0
-        self.settings["accent"] = self.accent_combo.currentText()
-        email = self.classroom_email_entry.text().strip()
-        password = self.classroom_password_entry.text()
         if email:
-            self.settings["classroom_email"] = email
-            try:
-                import keyring
-
-                keyring.set_password("component.classroom", email, password)
-                self.settings_status.setText("Settings saved (classroom credentials stored).")
-            except Exception as e:
-                self.settings_status.setText(f"Settings saved, but keyring error: {e}")
-        else:
-            self.settings.pop("classroom_email", None)
-            self.settings_status.setText("Settings saved.")
-        save_settings(self.settings)
-        self.settings_status.setText("Settings saved. Restart to fully apply scale.")
-        self.settings_status.setStyleSheet("color: #22c55e;")
-        # Apply accent immediately
-        try:
-            from PySide6.QtGui import QPalette, QColor
-
-            app = QApplication.instance()
-            palette = app.palette()
-            palette.setColor(QPalette.Highlight, QColor(ACCENT_COLORS.get(self.settings["accent"], "#2563eb")))
-            app.setPalette(palette)
-        except Exception:
-            pass
-
-    def switch_page(self, index):
-        self.stack.setCurrentIndex(index)
-        for i, btn in enumerate(self.sidebar_buttons):
-            btn.setChecked(i == index)
-
-    # ---------- common ----------
-    def refresh_all(self):
-        self.refresh_dashboard()
-        self.refresh_tasks()
-        self.refresh_calendar()
-        self.refresh_ha()
-        self.refresh_classroom()
-
-    def _scroll_area(self):
-        area = QScrollArea()
-        area.setWidgetResizable(True)
-        container = QWidget()
-        container.setLayout(QVBoxLayout())
-        area.setWidget(container)
-        return area
-
-    def _clear_layout(self, layout):
-        while layout.count():
-            item = layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
+            password = keyring.get_password(CLASSROOM_SERVICE, email)
+        if not password:
+            # Legacy entry created by older versions.
+            password = keyring.get_password(CLASSROOM_SERVICE, "email")
+    except Exception:
+        password = None
+    return email, password
 
 
-def apply_settings_to_app(app, settings):
-    from PySide6.QtGui import QPalette, QColor, QFont
-
+# ---------------------------------------------------------------------------
+# Serial ports
+# ---------------------------------------------------------------------------
+def list_serial_ports() -> list[str]:
+    """Return available serial port names (empty list if pyserial is absent)."""
+    ports: list[str] = []
     try:
-        scale = float(settings.get("gui_scale", 1.0))
+        import serial.tools.list_ports as list_ports
+
+        ports = [p.device for p in list_ports.comports()]
+    except Exception:
+        ports = []
+    with _state_lock:
+        state.serial_ports = ports
+    return ports
+
+
+# ---------------------------------------------------------------------------
+# Tasks
+# ---------------------------------------------------------------------------
+def task_to_dict(task: Task | None) -> dict | None:
+    """Convert a Task to a plain dict (None passes through)."""
+    if task is None:
+        return None
+    return task.to_dict() if hasattr(task, "to_dict") else dict(task)
+
+
+def format_task_due(task: Task) -> str:
+    """Human-readable due text, e.g. '2026-12-05 11:59 PM'."""
+    due_date = getattr(task, "due_date", "") or ""
+    due_time = getattr(task, "due_time", "") or ""
+    if due_date and due_time:
+        return f"{due_date} {due_time}"
+    return due_date or due_time or "No due date"
+
+
+def task_status_icon(task: Task) -> str:
+    """'✅' when done, '⏳' while pending."""
+    return "✅" if getattr(task, "status", "") == "done" else "⏳"
+
+
+def task_display(task: Task) -> dict:
+    """Task dict with extra display fields (due, icon, is_done)."""
+    data = task.to_dict()
+    data["due"] = format_task_due(task)
+    data["icon"] = task_status_icon(task)
+    data["is_done"] = data.get("status") == "done"
+    return data
+
+
+def add_task(
+    title: str,
+    description: str = "",
+    due_date: str = "",
+    due_time: str = "",
+    priority: int = 0,
+) -> Task:
+    """Create a task, refresh the cache, and return it."""
+    title = (title or "").strip()
+    if not title:
+        raise ValueError("Task title is required")
+    task = _tasks.add(
+        title=title,
+        description=description or "",
+        due_date=due_date or "",
+        due_time=due_time or "",
+        priority=int(priority or 0),
+    )
+    refresh_tasks()
+    return task
+
+
+def list_tasks(status: str | None = None) -> list[Task]:
+    """Return tasks from the task manager (optionally filtered by status)."""
+    return _tasks.list(status=status)
+
+
+def get_task(task_id: int) -> Task | None:
+    """Return one task by id."""
+    return _tasks.get(task_id)
+
+
+def update_task(task_id: int, **fields) -> Task | None:
+    """Update allowed task fields by id and return the updated task."""
+    task = _tasks.get(task_id)
+    if task is None:
+        return None
+    allowed = ("title", "description", "due_date", "due_time", "priority", "status")
+    for key in allowed:
+        if key in fields and fields[key] is not None:
+            value = fields[key]
+            setattr(task, key, int(value) if key == "priority" else value)
+    _tasks.update(task)
+    refresh_tasks()
+    return task
+
+
+def delete_task(task_id: int) -> bool:
+    """Delete a task; True when a row was removed."""
+    ok = _tasks.delete(task_id)
+    refresh_tasks()
+    return ok
+
+
+def complete_task(task_id: int) -> bool:
+    """Mark a task done."""
+    ok = _tasks.complete(task_id)
+    refresh_tasks()
+    return ok
+
+
+def reopen_task(task_id: int) -> bool:
+    """Mark a task pending again."""
+    ok = _tasks.reopen(task_id)
+    refresh_tasks()
+    return ok
+
+
+def clear_completed_tasks() -> int:
+    """Delete every completed task and return how many were removed."""
+    count = _tasks.clear_completed()
+    refresh_tasks()
+    return count
+
+
+def task_summary() -> dict:
+    """Return {total, pending, done, overdue, due_today}."""
+    return _tasks.summary()
+
+
+def due_today() -> list[Task]:
+    """Pending tasks due today."""
+    return _tasks.due_today()
+
+
+def overdue_tasks() -> list[Task]:
+    """Pending tasks past their due date."""
+    return _tasks.overdue()
+
+
+def refresh_tasks() -> list[Task]:
+    """Reload tasks and all task-derived state."""
+    tasks = _tasks.list()
+    summary = _tasks.summary()
+    today = _tasks.due_today()
+    late = _tasks.overdue()
+    with _state_lock:
+        state.tasks = tasks
+        state.task_summary = summary
+        state.due_today = today
+        state.overdue = late
+    return tasks
+
+
+# ---------------------------------------------------------------------------
+# Calendar
+# ---------------------------------------------------------------------------
+def _calender_module():
+    try:
+        import components
+
+        return components.calender
+    except Exception:
+        return None
+
+
+def _parse_datetime(value) -> datetime | None:
+    if not value:
+        return None
+    text = str(value)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def event_display(event: dict) -> dict:
+    """Return an event with a ready-to-render ``when`` string."""
+    start_raw = event.get("start")
+    end_raw = event.get("end")
+    start = _parse_datetime(start_raw)
+    all_day = bool(start_raw) and len(str(start_raw)) == 10
+
+    if all_day and start:
+        when = f"{start.strftime('%a %b %d')} (all day)"
+    elif start:
+        when = (
+            f"{start.strftime('%a %b %d, ')}"
+            f"{start.strftime('%I:%M %p').lstrip('0')}"
+        )
+    else:
+        when = str(start_raw or "No date")
+
+    return {
+        "id": event.get("id"),
+        "title": event.get("summary") or "(No title)",
+        "when": when,
+        "start": start_raw,
+        "end": end_raw,
+        "location": event.get("location") or "",
+        "description": event.get("description") or "",
+        "link": event.get("html_link"),
+    }
+
+
+def get_calendar_events(days: int = 7) -> list[dict]:
+    """Fetch upcoming events (raises when Calendar is not configured)."""
+    module = _calender_module()
+    if module is None:
+        raise RuntimeError("Calendar component unavailable")
+    return module.upcoming_events(days=days)
+
+
+def get_today_events() -> list[dict]:
+    """Fetch today's events."""
+    module = _calender_module()
+    if module is None:
+        raise RuntimeError("Calendar component unavailable")
+    return module.today_events()
+
+
+def refresh_calendar(days: int = 7) -> list[dict]:
+    """Refresh state.calendar_events; errors go into state.calendar_error."""
+    try:
+        events = get_calendar_events(days=days)
+    except Exception as exc:
+        with _state_lock:
+            state.calendar_events = []
+            state.calendar_error = str(exc)
+        return []
+    with _state_lock:
+        state.calendar_events = events
+        state.calendar_error = None
+    return events
+
+
+# ---------------------------------------------------------------------------
+# Home Assistant
+# ---------------------------------------------------------------------------
+def _ha_module():
+    try:
+        import components
+
+        return components.ha
+    except Exception:
+        return None
+
+
+def _json_safe(value):
+    """Recursively convert values so they can be JSON/UI serialised."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _entity_to_dict(entity_id: str, entity) -> dict:
+    attributes = getattr(entity, "attributes", None) or {}
+    return {
+        "entity_id": getattr(entity, "entity_id", entity_id),
+        "name": attributes.get("friendly_name") or entity_id,
+        "state": getattr(entity, "state", None),
+        "domain": entity_id.split(".", 1)[0],
+        "attributes": _json_safe(dict(attributes)),
+    }
+
+
+def ha_status() -> dict:
+    """Ping Home Assistant. Returns {ok, connected, error}."""
+    module = _ha_module()
+    if module is None:
+        return {
+            "ok": False,
+            "connected": False,
+            "error": "Home Assistant component unavailable",
+        }
+    try:
+        with module.get_client() as client:
+            running = bool(client.check_api_running())
+        return {
+            "ok": running,
+            "connected": running,
+            "error": None if running else "Home Assistant API is not running",
+        }
+    except Exception as exc:
+        return {"ok": False, "connected": False, "error": str(exc)}
+
+
+def get_ha_entities() -> dict:
+    """Return {entity_id: {entity_id, name, state, domain, attributes}}."""
+    module = _ha_module()
+    if module is None:
+        raise RuntimeError("Home Assistant component unavailable")
+    groups = module.list_entities()
+    entities: dict[str, dict] = {}
+    for group in (groups or {}).values():
+        for entity_id, entity in (getattr(group, "entities", None) or {}).items():
+            entities[entity_id] = _entity_to_dict(entity_id, entity)
+    return entities
+
+
+def refresh_home_assistant() -> dict:
+    """Refresh state.ha_entities / ha_connected; never raises for network errors."""
+    status = ha_status()
+    if not status["connected"]:
+        with _state_lock:
+            state.ha_connected = False
+            state.ha_entities = {}
+            state.ha_error = status.get("error")
+        return {}
+    try:
+        entities = get_ha_entities()
+    except Exception as exc:
+        with _state_lock:
+            state.ha_connected = False
+            state.ha_entities = {}
+            state.ha_error = str(exc)
+        return {}
+    with _state_lock:
+        state.ha_connected = True
+        state.ha_entities = entities
+        state.ha_error = None
+    return entities
+
+
+def ha_toggle(entity_id: str) -> bool:
+    """Toggle an entity, then refresh the cached entity list."""
+    module = _ha_module()
+    if module is None:
+        raise RuntimeError("Home Assistant component unavailable")
+    result = module.toggle(entity_id)
+    refresh_home_assistant()
+    return result
+
+
+def ha_turn_on(entity_id: str) -> bool:
+    """Turn an entity on, then refresh the cached entity list."""
+    module = _ha_module()
+    if module is None:
+        raise RuntimeError("Home Assistant component unavailable")
+    result = module.turn_on(entity_id)
+    refresh_home_assistant()
+    return result
+
+
+def ha_turn_off(entity_id: str) -> bool:
+    """Turn an entity off, then refresh the cached entity list."""
+    module = _ha_module()
+    if module is None:
+        raise RuntimeError("Home Assistant component unavailable")
+    result = module.turn_off(entity_id)
+    refresh_home_assistant()
+    return result
+
+
+def ha_call_service(domain: str, service: str, entity_id: str | None = None, **data):
+    """Call any Home Assistant service, then refresh the cached entities."""
+    module = _ha_module()
+    if module is None:
+        raise RuntimeError("Home Assistant component unavailable")
+    result = module.trigger(domain, service, entity_id=entity_id, data=data or None)
+    refresh_home_assistant()
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Google Classroom
+# ---------------------------------------------------------------------------
+def _classroom_module():
+    try:
+        import components
+
+        return components.classroom
+    except Exception:
+        return None
+
+
+def _to_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
     except (TypeError, ValueError):
-        scale = 1.0
-    font = app.font()
-    font.setPointSize(max(8, int(10 * scale)))
-    app.setFont(font)
-    accent = ACCENT_COLORS.get(settings.get("accent", "Blue"), "#2563eb")
-    palette = app.palette()
-    palette.setColor(QPalette.Highlight, QColor(accent))
-    palette.setColor(QPalette.Link, QColor(accent))
-    app.setPalette(palette)
-
-    qss = f"""
-    QMainWindow {{ background-color: #0b0f1c; }}
-    #sidebar {{ background-color: #141a2b; border-right: 1px solid #28304a; }}
-    #appTitle {{ color: #edf0f7; font-size: 22px; font-weight: bold; padding: 8px 4px; }}
-    QPushButton#navButton {{ background: transparent; color: #9aa3bd; border: none; border-radius: 8px; padding: 10px 12px; text-align: left; font-size: 14px; }}
-    QPushButton#navButton:hover {{ background: #1e2538; color: #edf0f7; }}
-    QPushButton#navButton:checked {{ background: {accent}; color: #ffffff; }}
-    QWidget {{ color: #edf0f7; }}
-    QFrame {{ background-color: #1e293b; border: 1px solid #334155; border-radius: 12px; }}
-    QLabel {{ background: transparent; border: none; }}
-    QLineEdit, QTextEdit, QComboBox, QDateEdit, QAbstractSpinBox, QScrollArea {{ background-color: #1e2538; border: 1px solid #28304a; border-radius: 6px; padding: 6px; color: #edf0f7; }}
-    QPushButton {{ background-color: {accent}; color: #ffffff; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; }}
-    QPushButton:hover {{ background-color: {accent}; opacity: 0.9; }}
-    QScrollArea {{ border: none; background: transparent; }}
-    QScrollBar:vertical {{ background: #141a2b; width: 10px; border: none; }}
-    QScrollBar::handle:vertical {{ background: #28304a; border-radius: 5px; min-height: 20px; }}
-    QTabWidget::pane {{ border: none; }}
-    """
-    app.setStyleSheet(qss)
+        return default
 
 
-def main():
-    import dbmgr
+def _normalise_assignment(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    name = (raw.get("name") or raw.get("title") or "Classroom assignment").strip()
+    class_name = raw.get("class", "") or ""
+    year = _to_int(raw.get("year"), 0)
+    month = _to_int(raw.get("month"), 0)
+    day = _to_int(raw.get("day"), 0)
+    hour = _to_int(raw.get("hour"), 11)
+    minute = _to_int(raw.get("minute"), 59)
+    period = (raw.get("period") or "pm").upper()
 
+    due_date = f"{year:04d}-{month:02d}-{day:02d}" if year and month and day else ""
+    return {
+        "title": name,
+        "class_name": class_name,
+        "display_title": f"{name} ({class_name})" if class_name else name,
+        "due_date": due_date,
+        "due_time": f"{hour}:{minute:02d} {period}",
+        "date_type": (raw.get("dateType") or "").lower(),
+        "type": (raw.get("type") or "").lower(),
+        "raw": raw,
+    }
+
+
+def load_classroom_feed() -> dict:
+    """Read task_manager_feed.json and normalise it."""
     try:
-        dbmgr.createTables()
-    except Exception as e:
-        print("DB init error:", e)
-    settings = load_settings()
-    app = QApplication(sys.argv)
-    apply_settings_to_app(app, settings)
-    win = NovaWindow()
-    win.show()
-    sys.exit(app.exec())
+        with open(FEED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except FileNotFoundError:
+        return {"last_updated": None, "assignments": []}
+    except Exception as exc:
+        return {"last_updated": None, "assignments": [], "error": str(exc)}
+
+    assignments = [
+        item
+        for item in (_normalise_assignment(a) for a in data.get("assignments", []))
+        if item is not None
+    ]
+    return {
+        "last_updated": data.get("last_updated"),
+        "assignments": assignments,
+    }
+
+
+def refresh_classroom_feed() -> list[dict]:
+    """Reload the classroom feed into state."""
+    feed = load_classroom_feed()
+    with _state_lock:
+        state.classroom_assignments = feed["assignments"]
+        state.classroom_last_updated = feed["last_updated"]
+        if feed.get("error"):
+            state.classroom_error = feed["error"]
+    return feed["assignments"]
+
+
+def classroom_is_running() -> bool:
+    """True while a scraper thread is active."""
+    return state.classroom_status == "running"
+
+
+def run_classroom_scraper(wait: bool = False) -> str:
+    """Run the Classroom scraper.
+
+    By default it runs in a background thread and returns "running" immediately.
+    Pass ``wait=True`` to block and return the final status.
+    """
+    module = _classroom_module()
+    if module is None:
+        with _state_lock:
+            state.classroom_status = "error"
+            state.classroom_error = "Classroom component unavailable"
+        return "error"
+    if classroom_is_running():
+        return "running"
+
+    def _job():
+        with _state_lock:
+            state.classroom_status = "running"
+            state.classroom_error = None
+        try:
+            module.scrape_classroom()
+            refresh_classroom_feed()
+            if not os.path.exists(FEED_FILE):
+                raise RuntimeError("Scraper finished but did not write a feed file")
+            with _state_lock:
+                state.classroom_status = "done"
+                state.classroom_error = None
+        except Exception as exc:
+            with _state_lock:
+                state.classroom_status = "error"
+                state.classroom_error = str(exc)
+
+    if wait:
+        _job()
+        return state.classroom_status
+
+    threading.Thread(target=_job, daemon=True, name="nova-classroom").start()
+    return "running"
+
+
+# ---------------------------------------------------------------------------
+# Component status + aggregate refreshes
+# ---------------------------------------------------------------------------
+def refresh_components() -> dict:
+    """Check every component and store the result in state.component_status."""
+    try:
+        import components
+
+        status = components.components_status()
+    except Exception as exc:
+        status = {"error": str(exc)}
+    with _state_lock:
+        state.component_status = status
+    return status
+
+
+def refresh_all(days: int = 7) -> dict:
+    """Refresh tasks, calendar, Home Assistant, classroom feed and components."""
+    refresh_tasks()
+    list_serial_ports()
+    refresh_classroom_feed()
+    refresh_calendar(days=days)
+    refresh_home_assistant()
+    refresh_components()
+    return get_state()
+
+
+def refresh_local() -> dict:
+    """Refresh only disk/local data (no network calls)."""
+    with _state_lock:
+        state.settings = load_settings()
+    refresh_tasks()
+    list_serial_ports()
+    refresh_classroom_feed()
+    return get_state()
+
+
+def get_state() -> dict:
+    """Plain-dict snapshot of everything (safe to hand to a UI/JSON)."""
+    with _state_lock:
+        return asdict(state)
+
+
+def get_dashboard() -> dict:
+    """Convenience bundle for a dashboard page."""
+    with _state_lock:
+        return {
+            "summary": dict(state.task_summary),
+            "due_today": [task_display(t) for t in state.due_today],
+            "overdue": [task_display(t) for t in state.overdue],
+            "calendar_events": [event_display(e) for e in state.calendar_events[:5]],
+            "calendar_error": state.calendar_error,
+            "ha_connected": state.ha_connected,
+            "ha_error": state.ha_error,
+            "classroom_assignments": list(state.classroom_assignments[:5]),
+            "classroom_last_updated": state.classroom_last_updated,
+            "classroom_status": state.classroom_status,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
+def init(refresh_network: bool = False) -> dict:
+    """Initialise the database and local caches.
+
+    Pass ``refresh_network=True`` to also fetch Calendar and Home Assistant.
+    """
+    dbmgr.createTables()
+    with _state_lock:
+        state.settings = load_settings()
+    refresh_tasks()
+    list_serial_ports()
+    refresh_classroom_feed()
+    if refresh_network:
+        refresh_calendar()
+        refresh_home_assistant()
+        refresh_components()
+    return get_state()
+
+
+def nicegui_main():
+    """UI entry point used by main.py.
+
+    ``gui.py`` intentionally contains no UI.  Build your NiceGUI pages and
+    replace this body with your ``ui.run(...)`` call, using the variables and
+    functions above.
+    """
+    init()
+    print(
+        "\nNova backend is ready, but no UI is built yet.\n"
+        "Build your NiceGUI pages and start them from gui.nicegui_main().\n"
+        "See the gui module docstring and gui.VARIABLES for available data.\n"
+    )
+
+
+__all__ = [
+    "ACCENT_COLORS",
+    "BASE_DIR",
+    "DEFAULT_SETTINGS",
+    "FEED_FILE",
+    "SCALE_OPTIONS",
+    "SETTINGS_FILE",
+    "SETTINGS_KEYS",
+    "VARIABLES",
+    "NovaState",
+    "state",
+    "accent_color",
+    "add_task",
+    "classroom_is_running",
+    "clear_completed_tasks",
+    "complete_task",
+    "delete_task",
+    "due_today",
+    "event_display",
+    "format_task_due",
+    "get_calendar_events",
+    "get_classroom_credentials",
+    "get_dashboard",
+    "get_ha_entities",
+    "get_setting",
+    "get_state",
+    "get_task",
+    "get_today_events",
+    "ha_call_service",
+    "ha_status",
+    "ha_toggle",
+    "ha_turn_off",
+    "ha_turn_on",
+    "init",
+    "list_serial_ports",
+    "list_tasks",
+    "load_classroom_feed",
+    "load_settings",
+    "nicegui_main",
+    "overdue_tasks",
+    "refresh_all",
+    "refresh_calendar",
+    "refresh_classroom_feed",
+    "refresh_components",
+    "refresh_home_assistant",
+    "refresh_local",
+    "refresh_tasks",
+    "reopen_task",
+    "run_classroom_scraper",
+    "save_classroom_credentials",
+    "save_settings",
+    "task_display",
+    "task_status_icon",
+    "task_summary",
+    "task_to_dict",
+    "update_accent",
+    "update_classroom_email",
+    "update_esp_port",
+    "update_scale",
+    "update_task",
+]
 
 
 if __name__ == "__main__":
-    main()
+    import pprint
+
+    pprint.pprint(init())
