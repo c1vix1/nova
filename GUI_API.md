@@ -1,10 +1,10 @@
-# Nova GUI API (`gui.py`)
+# Nova GUI API (`guiapi.py`)
 
-`gui.py` is now **backend only** — no NiceGUI imports, no pages. Import it from
-your UI, read the live `state` object, and call the functions below.
+`guiapi.py` is the **backend only** — no NiceGUI imports, no pages. `gui.py`
+imports it and renders the NiceGUI front-end. Your UI can do the same:
 
 ```python
-import gui
+import guiapi as gui
 
 gui.init()          # database + local caches (no network)
 gui.refresh_all()   # tasks + calendar + Home Assistant + classroom + components
@@ -157,23 +157,15 @@ Assignments are normalised to:
 
 ---
 
-## Building the UI
+## The UI
 
-Replace `gui.nicegui_main()` with your NiceGUI startup:
+`gui.py` is the NiceGUI front-end (sidebar, dashboard, tasks, calendar, Home
+Assistant, classroom, settings). `main.py` starts it through
+`gui.nicegui_main()`. Run:
 
-```python
-from nicegui import ui
-
-def nicegui_main():
-    gui.init()
-
-    @ui.page("/")
-    def home():
-        ui.label(f"Tasks: {gui.state.task_summary['pending']}")
-        # build your pages here...
-
-    ui.run(title="Nova", reload=False)
+```powershell
+& 'C:\Users\calvi\miniconda3\python.exe' main.py
 ```
 
-`python main.py` currently initialises the backend and prints a reminder that
-the UI still needs to be built.
+To build a different UI, load the backend as shown above, build your pages, and
+call `ui.run(...)` from your own entry point.

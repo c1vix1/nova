@@ -207,9 +207,6 @@ def parse(raw):
     task["minute"] = minute
     task["period"] = period
     tasks.append(task)
-  print("-----------------Check 2 ---------------------")
-  print(tasks)
-  print("------------- Check 2 Finsh ------------------")
   return tasks
 
 

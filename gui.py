@@ -1,908 +1,738 @@
-"""Nova GUI backend API.
+"""Nova NiceGUI front-end.
 
-``gui.py`` no longer contains any UI code.  It exposes a single live ``state``
-object plus plain functions for every piece of data a UI needs.  Build your
-NiceGUI (or Qt, or web) front-end on top of this module.
+Run with the conda interpreter (the one that has NiceGUI installed):
 
-Live state
-----------
-``state`` is a :class:`NovaState` dataclass.  Read it directly, or call
-``get_state()`` for a plain-dict snapshot.
+    & 'C:\\Users\\calvi\\miniconda3\\python.exe' main.py
 
-    state.settings                 dict   persisted settings
-    state.tasks                    list   all tasks (Task objects)
-    state.task_summary             dict   total/pending/done/overdue/due_today
-    state.due_today                list   pending tasks due today
-    state.overdue                  list   pending tasks past their due date
-    state.calendar_events          list   Google Calendar event dicts
-    state.calendar_error           str    last calendar error (or None)
-    state.ha_entities              dict   entity_id -> entity dict
-    state.ha_connected             bool   Home Assistant reachable
-    state.ha_error                 str    last HA error (or None)
-    state.classroom_assignments    list   normalised classroom assignments
-    state.classroom_last_updated   str    timestamp from the feed file
-    state.classroom_status         str    idle | running | done | error
-    state.classroom_error          str    last scrape error (or None)
-    state.serial_ports             list   available serial port names
-    state.component_status         dict   result of components_status()
-
-Typical UI flow
----------------
-    import gui
-
-    gui.init()                  # DB + local caches, no network
-    gui.refresh_all()           # tasks + calendar + HA + classroom feed
-
-    gui.add_task("Essay", due_date="2026-12-05", due_time="11:59 PM")
-    gui.complete_task(task_id)
-    gui.run_classroom_scraper() # background thread
-    gui.save_settings(accent="Green", gui_scale=1.25)
-
-Every refresh function is safe to call repeatedly and never raises for
-network failures; errors are stored in the matching ``*_error`` variable.
+All data comes from ``guiapi.py``; this module only renders it.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import sys
-import threading
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
-from typing import Any
+from contextlib import contextmanager
+from datetime import date
+
+from nicegui import background_tasks, run, ui
+
+import guiapi as gui
 
 # ---------------------------------------------------------------------------
-# Paths and constants
+# Theme / constants
 # ---------------------------------------------------------------------------
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-if PROJECT_DIR not in sys.path:
-    sys.path.insert(0, PROJECT_DIR)
+NAV = [
+    ('/', 'Dashboard', 'dashboard'),
+    ('/tasks', 'Tasks', 'task_alt'),
+    ('/calendar', 'Calendar', 'calendar_month'),
+    ('/home-assistant', 'Home Assistant', 'home'),
+    ('/classroom', 'Classroom', 'school'),
+    ('/settings', 'Settings', 'settings'),
+]
 
-BASE_DIR = PROJECT_DIR
-SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-FEED_FILE = os.path.join(BASE_DIR, "task_manager_feed.json")
+CARD_STYLE = (
+    'background-color: #141822; '
+    'border: 1px solid rgba(255, 255, 255, 0.07); '
+    'border-radius: 16px;'
+)
 
-CLASSROOM_SERVICE = "component.classroom"
+PRIORITY = {
+    0: ('Low', 'grey-7'),
+    1: ('Normal', 'blue-5'),
+    2: ('High', 'orange-6'),
+    3: ('Urgent', 'red-5'),
+}
+PRIORITY_OPTIONS = {value: label for value, (label, _) in PRIORITY.items()}
 
-DEFAULT_SETTINGS: dict[str, Any] = {
-    "esp_port": "",
-    "gui_scale": 1.0,
-    "accent": "Blue",
-    "theme": "dark",
-    "classroom_email": "",
+TOGGLE_DOMAINS = {
+    'light', 'switch', 'fan', 'input_boolean',
+    'automation', 'script', 'scene', 'cover', 'media_player',
 }
 
-ACCENT_COLORS: dict[str, str] = {
-    "Blue": "#2563eb",
-    "Green": "#16a34a",
-    "Purple": "#7c3aed",
-    "Orange": "#ea580c",
-    "Red": "#dc2626",
+DOMAIN_ICONS = {
+    'light': 'lightbulb',
+    'switch': 'toggle_on',
+    'fan': 'wind_power',
+    'sensor': 'sensors',
+    'binary_sensor': 'sensors',
+    'climate': 'thermostat',
+    'media_player': 'play_circle',
+    'cover': 'window',
+    'automation': 'bolt',
+    'script': 'description',
+    'scene': 'palette',
+    'person': 'person',
+    'input_boolean': 'toggle_on',
 }
 
-SCALE_OPTIONS = (0.8, 1.0, 1.25, 1.5, 2.0)
 
-# Descriptions of everything in ``state`` (handy for building a UI).
-VARIABLES: dict[str, str] = {
-    "settings": "Persisted settings (see SETTINGS_KEYS).",
-    "tasks": "All tasks as Task objects, sorted by due date/time.",
-    "task_summary": "Counts: total, pending, done, overdue, due_today.",
-    "due_today": "Pending tasks whose due_date is today.",
-    "overdue": "Pending tasks whose due_date is before today.",
-    "calendar_events": "Upcoming Google Calendar events (list of dicts).",
-    "calendar_error": "Last calendar error message, or None.",
-    "ha_entities": "Home Assistant entities keyed by entity_id.",
-    "ha_connected": "True when Home Assistant responded to a check.",
-    "ha_error": "Last Home Assistant error message, or None.",
-    "classroom_assignments": "Assignments from task_manager_feed.json.",
-    "classroom_last_updated": "Timestamp from the classroom feed.",
-    "classroom_status": "idle | running | done | error.",
-    "classroom_error": "Last classroom scraper error, or None.",
-    "serial_ports": "Serial ports currently available.",
-    "component_status": "Result of components.components_status().",
-}
-
-SETTINGS_KEYS: dict[str, str] = {
-    "esp_port": "Selected ESP32 serial port (e.g. COM3).",
-    "gui_scale": "UI scale factor (0.8 - 2.0).",
-    "accent": "Accent colour name (key of ACCENT_COLORS).",
-    "theme": "dark or light.",
-    "classroom_email": "Google Classroom account email.",
-}
-
-# ---------------------------------------------------------------------------
-# Imports from the rest of Nova
-# ---------------------------------------------------------------------------
-import dbmgr  # noqa: E402
-from taskmgr.manager import manager as _tasks  # noqa: E402
-from taskmgr.task import Task  # noqa: E402
-
-_state_lock = threading.RLock()
+def accent_color() -> str:
+    """Current accent hex from the cached settings (no disk read)."""
+    name = gui.state.settings.get('accent', 'Blue')
+    return gui.ACCENT_COLORS.get(name, gui.ACCENT_COLORS['Blue'])
 
 
-# ---------------------------------------------------------------------------
-# Live state
-# ---------------------------------------------------------------------------
-@dataclass
-class NovaState:
-    settings: dict = field(default_factory=dict)
-    tasks: list = field(default_factory=list)
-    task_summary: dict = field(default_factory=dict)
-    due_today: list = field(default_factory=list)
-    overdue: list = field(default_factory=list)
-    calendar_events: list = field(default_factory=list)
-    calendar_error: str | None = None
-    ha_entities: dict = field(default_factory=dict)
-    ha_connected: bool = False
-    ha_error: str | None = None
-    classroom_assignments: list = field(default_factory=list)
-    classroom_last_updated: str | None = None
-    classroom_status: str = "idle"
-    classroom_error: str | None = None
-    serial_ports: list = field(default_factory=list)
-    component_status: dict = field(default_factory=dict)
-
-
-# ---------------------------------------------------------------------------
-# Settings
-# ---------------------------------------------------------------------------
-def load_settings() -> dict:
-    """Read settings.json and merge it over DEFAULT_SETTINGS."""
-    data: dict = {}
+def ampm(value: str | None) -> str:
+    """Convert a 24h time from ui.time_input to 'h:mm AM/PM'."""
+    if not value:
+        return ''
     try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except FileNotFoundError:
-        pass
-    except Exception as exc:  # malformed JSON, permissions, ...
-        print(f"[Nova] Settings load error: {exc}")
-    merged = dict(DEFAULT_SETTINGS)
-    merged.update(data)
-    return merged
+        hours, minutes = value.split(':')[:2]
+        hour, minute = int(hours), int(minutes)
+    except (TypeError, ValueError):
+        return value
+    period = 'AM' if hour < 12 else 'PM'
+    hour = hour % 12 or 12
+    return f'{hour}:{minute:02d} {period}'
 
 
-state = NovaState(settings=load_settings())
+def empty(text: str, icon: str = 'inbox') -> None:
+    with ui.column().classes('w-full items-center justify-center gap-2 py-10 text-grey-6'):
+        ui.icon(icon, size='2rem')
+        ui.label(text).classes('text-sm')
 
 
-def save_settings(settings: dict | None = None, **changes) -> dict:
-    """Merge ``settings``/``changes`` into settings.json and return the result."""
-    merged = load_settings()
-    if settings:
-        merged.update(settings)
-    merged.update(changes)
-    try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(merged, f, indent=2)
-    except Exception as exc:
-        print(f"[Nova] Settings save error: {exc}")
-    with _state_lock:
-        state.settings = merged
-    return merged
+def stat(label: str, value, icon: str, color: str) -> None:
+    with ui.card().classes('flex-1 min-w-[150px] p-4 gap-1').style(CARD_STYLE):
+        with ui.row().classes('w-full items-center justify-between'):
+            ui.label(label).classes('text-xs uppercase tracking-wider text-grey-5')
+            ui.icon(icon, size='1.3rem').style(f'color: {color}')
+        ui.label(str(value)).classes('text-3xl font-bold text-white')
 
 
-def get_setting(key: str, default=None):
-    """Return one setting from disk."""
-    return load_settings().get(key, default)
-
-
-def update_accent(colour: str) -> str:
-    """Save an accent colour name and return its hex value."""
-    if colour not in ACCENT_COLORS:
-        raise ValueError(f"Unknown accent colour: {colour!r}")
-    save_settings(accent=colour)
-    return ACCENT_COLORS[colour]
-
-
-def accent_color(colour: str | None = None) -> str:
-    """Return the hex value for ``colour`` (or for the saved accent)."""
-    name = colour or get_setting("accent", "Blue")
-    return ACCENT_COLORS.get(name, ACCENT_COLORS["Blue"])
-
-
-def update_scale(value) -> float:
-    """Save a clamped UI scale factor."""
-    factor = float(value)
-    factor = max(0.5, min(3.0, factor))
-    save_settings(gui_scale=factor)
-    return factor
-
-
-def update_esp_port(port: str) -> str:
-    """Save the selected ESP32 serial port."""
-    port = (port or "").strip()
-    save_settings(esp_port=port)
-    return port
-
-
-def update_classroom_email(email: str) -> str:
-    """Save the Classroom email (password stays in the OS keyring)."""
-    email = (email or "").strip()
-    save_settings(classroom_email=email)
-    return email
-
-
-def save_classroom_credentials(email: str, password: str | None = None) -> str:
-    """Save the Classroom email and (optionally) store its password in keyring."""
-    email = update_classroom_email(email)
-    if password:
-        try:
-            import keyring
-
-            keyring.set_password(CLASSROOM_SERVICE, email, password)
-        except Exception as exc:
-            raise RuntimeError(f"Could not store password in keyring: {exc}") from exc
-    return email
-
-
-def get_classroom_credentials() -> tuple[str | None, str | None]:
-    """Return (email, password) using settings.json + the OS keyring."""
-    email = get_setting("classroom_email") or os.getenv("CLASSROOM_EMAIL")
-    password = None
-    try:
-        import keyring
-
-        if email:
-            password = keyring.get_password(CLASSROOM_SERVICE, email)
-        if not password:
-            # Legacy entry created by older versions.
-            password = keyring.get_password(CLASSROOM_SERVICE, "email")
-    except Exception:
-        password = None
-    return email, password
+def panel():
+    return ui.card().classes('w-full p-5 gap-3').style(CARD_STYLE)
 
 
 # ---------------------------------------------------------------------------
-# Serial ports
+# Shared page shell
 # ---------------------------------------------------------------------------
-def list_serial_ports() -> list[str]:
-    """Return available serial port names (empty list if pyserial is absent)."""
-    ports: list[str] = []
-    try:
-        import serial.tools.list_ports as list_ports
+@contextmanager
+def shell(active: str, title: str, subtitle: str = ''):
+    gui.refresh_local()
+    accent = accent_color()
+    scale = float(gui.state.settings.get('gui_scale') or 1.0)
 
-        ports = [p.device for p in list_ports.comports()]
-    except Exception:
-        ports = []
-    with _state_lock:
-        state.serial_ports = ports
-    return ports
+    ui.colors(primary=accent)
+    ui.dark_mode(value=True)
+    ui.query('body').style('background-color: #0b0d12; color: #e5e7eb;')
+    ui.query('.nicegui-content').style('padding: 0; gap: 0;')
+    ui.query('html').style(f'font-size: {scale * 100:.0f}%;')
+
+    with ui.left_drawer(value=True, fixed=True).props('width=250 breakpoint=0').style(
+        'background: linear-gradient(180deg, #141824 0%, #0c0f16 100%);'
+        'border-right: 1px solid rgba(255, 255, 255, 0.06);'
+    ):
+        with ui.column().classes('w-full h-full p-4 gap-1'):
+            with ui.row().classes('items-center gap-2 px-2 py-4'):
+                ui.icon('auto_awesome', size='1.6rem').style(f'color: {accent}')
+                ui.label('NOVA').classes('text-2xl font-black tracking-widest text-white')
+
+            for path, label, icon in NAV:
+                button = ui.button(label, icon=icon,
+                                   on_click=lambda p=path: ui.navigate.to(p))
+                button.props('flat no-caps').classes(
+                    'w-full justify-start rounded-xl text-grey-4')
+                if path == active:
+                    button.style(
+                        f'background-color: {accent}22; color: {accent};'
+                        'font-weight: 600;'
+                    )
+
+            ui.space()
+
+            with ui.column().classes('px-2 pb-2 gap-1 text-xs text-grey-6'):
+                ui.label(f"Tasks: {gui.state.task_summary.get('pending', 0)} pending")
+                ui.label(f'Classroom: {gui.state.classroom_status}')
+                ui.label(f'Scale: {scale:g}x')
+                ui.label('Nova Server').classes('text-grey-7 pt-2')
+
+    with ui.column().classes(
+        'w-full max-w-[1150px] mx-auto p-5 md:p-8 gap-5'
+    ) as content:
+        with ui.column().classes('gap-0'):
+            ui.label(title).classes('text-3xl font-bold text-white')
+            if subtitle:
+                ui.label(subtitle).classes('text-sm text-grey-5')
+        yield content
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+@ui.page('/')
+def dashboard_page() -> None:
+    with shell('/', 'Dashboard', date.today().strftime('%A, %B %d, %Y')):
+
+        @ui.refreshable
+        def body() -> None:
+            summary = gui.state.task_summary
+            with ui.row().classes('w-full gap-4 flex-wrap'):
+                stat('Pending', summary.get('pending', 0), 'pending_actions', '#60a5fa')
+                stat('Done', summary.get('done', 0), 'task_alt', '#34d399')
+                stat('Events', len(gui.state.calendar_events), 'calendar_month', '#f472b6')
+                stat(
+                    'Home Assistant',
+                    'Online' if gui.state.ha_connected else 'Offline',
+                    'home',
+                    '#34d399' if gui.state.ha_connected else '#f87171',
+                )
+
+            with ui.row().classes('w-full gap-4 flex-wrap items-stretch'):
+                # Due today (blue)
+                with ui.card().classes('flex-1 min-w-[300px] p-5 gap-2').style(
+                    'background-color: rgba(37, 99, 235, 0.14);'
+                    'border: 1px solid rgba(96, 165, 250, 0.35);'
+                    'border-radius: 16px;'
+                ):
+                    with ui.row().classes('w-full items-center gap-2'):
+                        ui.icon('today', size='1.2rem').style('color: #60a5fa')
+                        ui.label('Due Today').classes('text-lg font-semibold text-white')
+                        ui.space()
+                        ui.badge(str(len(gui.state.due_today)), color='blue-5')
+                    if not gui.state.due_today:
+                        ui.label('Nothing due today 🎉').classes('text-sm text-grey-4 py-4')
+                    for task in gui.state.due_today:
+                        with ui.row().classes('w-full items-center gap-2 py-1'):
+                            ui.label('⏳')
+                            ui.label(task.title).classes('text-sm text-white flex-1')
+                            ui.label(task.due_time or 'Any time').classes('text-xs text-blue-2')
+
+                # Upcoming events (green)
+                with ui.card().classes('flex-1 min-w-[300px] p-5 gap-2').style(
+                    'background-color: rgba(22, 163, 74, 0.12);'
+                    'border: 1px solid rgba(74, 222, 128, 0.35);'
+                    'border-radius: 16px;'
+                ):
+                    with ui.row().classes('w-full items-center gap-2'):
+                        ui.icon('event', size='1.2rem').style('color: #4ade80')
+                        ui.label('Upcoming Events').classes('text-lg font-semibold text-white')
+                        ui.space()
+                        ui.badge(str(len(gui.state.calendar_events)), color='green-6')
+
+                    if gui.state.calendar_error:
+                        ui.label('Calendar unavailable').classes('text-sm text-amber-3')
+                        ui.label(gui.state.calendar_error).classes('text-xs text-grey-5')
+                    elif not gui.state.calendar_events:
+                        ui.label('No events cached yet.').classes('text-sm text-grey-4 py-4')
+                    for event in gui.state.calendar_events[:5]:
+                        shown = gui.event_display(event)
+                        with ui.row().classes('w-full items-start gap-2 py-1'):
+                            ui.icon('event', size='0.9rem').classes('mt-1').style('color: #4ade80')
+                            with ui.column().classes('flex-1 gap-0 min-w-0'):
+                                ui.label(shown['title']).classes('text-sm text-white')
+                                ui.label(shown['when']).classes('text-xs text-green-2')
+
+        async def refresh() -> None:
+            ui.notify('Refreshing all data…', type='ongoing')
+            await run.io_bound(gui.refresh_all)
+            body.refresh()
+            ui.notify('Data refreshed', type='positive')
+
+        with ui.row().classes('w-full justify-end'):
+            ui.button('Refresh all', icon='refresh', on_click=refresh).props('unelevated')
+
+        body()
+
+        # First visit with no calendar/HA cache: warm it in the background.
+        needs_warm = (
+            (not gui.state.calendar_events and not gui.state.calendar_error)
+            or (not gui.state.ha_entities and not gui.state.ha_error)
+        )
+        if needs_warm:
+            async def warm() -> None:
+                await run.io_bound(gui.refresh_all)
+                try:
+                    body.refresh()
+                except Exception:
+                    pass  # page was closed while refreshing
+
+            background_tasks.create(warm(), name='nova-dashboard-warm',
+                                    context=ui.context.client)
 
 
 # ---------------------------------------------------------------------------
 # Tasks
 # ---------------------------------------------------------------------------
-def task_to_dict(task: Task | None) -> dict | None:
-    """Convert a Task to a plain dict (None passes through)."""
-    if task is None:
-        return None
-    return task.to_dict() if hasattr(task, "to_dict") else dict(task)
+@ui.page('/tasks')
+def tasks_page() -> None:
+    with shell('/tasks', 'Tasks', 'Everything on your plate'):
+
+        @ui.refreshable
+        def task_list() -> None:
+            pending = [t for t in gui.state.tasks if t.status != 'done']
+            done = [t for t in gui.state.tasks if t.status == 'done']
+
+            def clear_done() -> None:
+                gui.clear_completed_tasks()
+                task_list.refresh()
+                ui.notify('Completed tasks cleared', type='positive')
+
+            with panel():
+                with ui.row().classes('w-full items-center justify-between'):
+                    ui.label(f'{len(pending)} pending').classes('text-sm text-grey-5')
+                    if done:
+                        ui.button('Clear completed', icon='delete_sweep',
+                                  on_click=clear_done).props('flat dense color=grey')
+
+                if not pending:
+                    empty('All caught up 🎉', 'task_alt')
+                for task in pending:
+                    task_row(task, task_list.refresh)
+
+            if done:
+                with ui.expansion(f'Completed ({len(done)})', icon='task_alt').classes('w-full'):
+                    for task in done:
+                        task_row(task, task_list.refresh)
+
+        def add_task() -> None:
+            title = (title_input.value or '').strip()
+            if not title:
+                ui.notify('Please enter a task title', type='warning')
+                return
+            gui.add_task(
+                title,
+                description=description_input.value or '',
+                due_date=date_input.value or '',
+                due_time=ampm(time_input.value),
+                priority=int(priority_input.value or 0),
+            )
+            title_input.value = ''
+            description_input.value = ''
+            date_input.value = ''
+            time_input.value = ''
+            task_list.refresh()
+            ui.notify('Task added', type='positive')
+
+        with panel():
+            ui.label('New task').classes('text-lg font-semibold text-white')
+            with ui.row().classes('w-full gap-3 flex-wrap items-end'):
+                title_input = ui.input('Title').props('outlined dense').classes(
+                    'flex-1 min-w-[220px]')
+                date_input = ui.date_input('Due date').props('outlined dense').classes('w-44')
+                time_input = ui.time_input('Due time').props('outlined dense').classes('w-36')
+                priority_input = ui.select(
+                    PRIORITY_OPTIONS, value=1, label='Priority',
+                ).props('outlined dense').classes('w-36')
+            description_input = ui.textarea('Description').props(
+                'outlined dense autogrow').classes('w-full')
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Add task', icon='add', on_click=add_task).props('unelevated')
+
+        task_list()
 
 
-def format_task_due(task: Task) -> str:
-    """Human-readable due text, e.g. '2026-12-05 11:59 PM'."""
-    due_date = getattr(task, "due_date", "") or ""
-    due_time = getattr(task, "due_time", "") or ""
-    if due_date and due_time:
-        return f"{due_date} {due_time}"
-    return due_date or due_time or "No due date"
+def task_row(task, refresh) -> None:
+    is_done = task.status == 'done'
+    today = date.today().isoformat()
+    is_overdue = bool(task.due_date) and task.due_date < today and not is_done
+    label, color = PRIORITY.get(task.priority, PRIORITY[1])
 
+    def toggle() -> None:
+        if is_done:
+            gui.reopen_task(task.id)
+        else:
+            gui.complete_task(task.id)
+        refresh()
 
-def task_status_icon(task: Task) -> str:
-    """'✅' when done, '⏳' while pending."""
-    return "✅" if getattr(task, "status", "") == "done" else "⏳"
+    def remove() -> None:
+        gui.delete_task(task.id)
+        refresh()
+        ui.notify('Task deleted', type='positive')
 
+    with ui.row().classes('w-full items-start gap-3 py-3 border-b border-white/5'):
+        ui.button(
+            icon='check_circle' if is_done else 'radio_button_unchecked',
+            on_click=toggle,
+        ).props('flat round dense').style(
+            'color: #34d399;' if is_done else f'color: {accent_color()};'
+        )
 
-def task_display(task: Task) -> dict:
-    """Task dict with extra display fields (due, icon, is_done)."""
-    data = task.to_dict()
-    data["due"] = format_task_due(task)
-    data["icon"] = task_status_icon(task)
-    data["is_done"] = data.get("status") == "done"
-    return data
+        with ui.column().classes('flex-1 gap-0 min-w-0'):
+            ui.label(task.title).classes(
+                'text-sm font-medium ' + ('text-grey-5 line-through' if is_done else 'text-white')
+            )
+            if task.description:
+                ui.label(task.description).classes('text-xs text-grey-6')
+            with ui.row().classes('items-center gap-2 mt-1'):
+                ui.label(gui.format_task_due(task)).classes(
+                    'text-xs ' + ('text-red-4' if is_overdue else 'text-grey-5')
+                )
+                ui.badge(label, color=color).props('outline')
 
-
-def add_task(
-    title: str,
-    description: str = "",
-    due_date: str = "",
-    due_time: str = "",
-    priority: int = 0,
-) -> Task:
-    """Create a task, refresh the cache, and return it."""
-    title = (title or "").strip()
-    if not title:
-        raise ValueError("Task title is required")
-    task = _tasks.add(
-        title=title,
-        description=description or "",
-        due_date=due_date or "",
-        due_time=due_time or "",
-        priority=int(priority or 0),
-    )
-    refresh_tasks()
-    return task
-
-
-def list_tasks(status: str | None = None) -> list[Task]:
-    """Return tasks from the task manager (optionally filtered by status)."""
-    return _tasks.list(status=status)
-
-
-def get_task(task_id: int) -> Task | None:
-    """Return one task by id."""
-    return _tasks.get(task_id)
-
-
-def update_task(task_id: int, **fields) -> Task | None:
-    """Update allowed task fields by id and return the updated task."""
-    task = _tasks.get(task_id)
-    if task is None:
-        return None
-    allowed = ("title", "description", "due_date", "due_time", "priority", "status")
-    for key in allowed:
-        if key in fields and fields[key] is not None:
-            value = fields[key]
-            setattr(task, key, int(value) if key == "priority" else value)
-    _tasks.update(task)
-    refresh_tasks()
-    return task
-
-
-def delete_task(task_id: int) -> bool:
-    """Delete a task; True when a row was removed."""
-    ok = _tasks.delete(task_id)
-    refresh_tasks()
-    return ok
-
-
-def complete_task(task_id: int) -> bool:
-    """Mark a task done."""
-    ok = _tasks.complete(task_id)
-    refresh_tasks()
-    return ok
-
-
-def reopen_task(task_id: int) -> bool:
-    """Mark a task pending again."""
-    ok = _tasks.reopen(task_id)
-    refresh_tasks()
-    return ok
-
-
-def clear_completed_tasks() -> int:
-    """Delete every completed task and return how many were removed."""
-    count = _tasks.clear_completed()
-    refresh_tasks()
-    return count
-
-
-def task_summary() -> dict:
-    """Return {total, pending, done, overdue, due_today}."""
-    return _tasks.summary()
-
-
-def due_today() -> list[Task]:
-    """Pending tasks due today."""
-    return _tasks.due_today()
-
-
-def overdue_tasks() -> list[Task]:
-    """Pending tasks past their due date."""
-    return _tasks.overdue()
-
-
-def refresh_tasks() -> list[Task]:
-    """Reload tasks and all task-derived state."""
-    tasks = _tasks.list()
-    summary = _tasks.summary()
-    today = _tasks.due_today()
-    late = _tasks.overdue()
-    with _state_lock:
-        state.tasks = tasks
-        state.task_summary = summary
-        state.due_today = today
-        state.overdue = late
-    return tasks
+        ui.button(icon='delete_outline', on_click=remove).props(
+            'flat round dense color=grey-6')
 
 
 # ---------------------------------------------------------------------------
 # Calendar
 # ---------------------------------------------------------------------------
-def _calender_module():
-    try:
-        import components
+@ui.page('/calendar')
+def calendar_page() -> None:
+    with shell('/calendar', 'Calendar', 'Next 7 days'):
 
-        return components.calender
-    except Exception:
-        return None
+        @ui.refreshable
+        def events_view() -> None:
+            with panel():
+                if gui.state.calendar_error:
+                    ui.label('Google Calendar is not available').classes(
+                        'text-base font-semibold text-amber-3')
+                    ui.label(gui.state.calendar_error).classes('text-sm text-grey-5')
+                    ui.label(
+                        'Add a credentials.json file or set CALENDER_API_KEY in .env.'
+                    ).classes('text-xs text-grey-6')
+                if not gui.state.calendar_events:
+                    empty('No events cached. Press Refresh.', 'event_busy')
+                for event in gui.state.calendar_events:
+                    shown = gui.event_display(event)
+                    with ui.row().classes(
+                        'w-full items-start gap-3 py-3 border-b border-white/5'
+                    ):
+                        with ui.column().classes('items-center gap-0 w-16'):
+                            ui.icon('event', size='1.1rem').style(
+                                f'color: {accent_color()}')
+                        with ui.column().classes('flex-1 gap-0 min-w-0'):
+                            ui.label(shown['title']).classes('text-sm font-medium text-white')
+                            ui.label(shown['when']).classes('text-xs text-grey-5')
+                            if shown['location']:
+                                ui.label(shown['location']).classes('text-xs text-grey-6')
+                            if shown['description']:
+                                ui.label(shown['description']).classes(
+                                    'text-xs text-grey-6 line-clamp-2')
+                        if shown['link']:
+                            ui.link('Open', shown['link']).classes('text-xs').props(
+                                'target=_blank')
 
+        async def refresh() -> None:
+            ui.notify('Refreshing calendar…', type='ongoing')
+            await run.io_bound(gui.refresh_calendar)
+            events_view.refresh()
+            if gui.state.calendar_error:
+                ui.notify(gui.state.calendar_error, type='negative')
+            else:
+                ui.notify(f'{len(gui.state.calendar_events)} events', type='positive')
 
-def _parse_datetime(value) -> datetime | None:
-    if not value:
-        return None
-    text = str(value)
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        return datetime.fromisoformat(text)
-    except ValueError:
-        return None
+        with ui.row().classes('w-full justify-end'):
+            ui.button('Refresh', icon='refresh', on_click=refresh).props('unelevated')
 
-
-def event_display(event: dict) -> dict:
-    """Return an event with a ready-to-render ``when`` string."""
-    start_raw = event.get("start")
-    end_raw = event.get("end")
-    start = _parse_datetime(start_raw)
-    all_day = bool(start_raw) and len(str(start_raw)) == 10
-
-    if all_day and start:
-        when = f"{start.strftime('%a %b %d')} (all day)"
-    elif start:
-        when = (
-            f"{start.strftime('%a %b %d, ')}"
-            f"{start.strftime('%I:%M %p').lstrip('0')}"
-        )
-    else:
-        when = str(start_raw or "No date")
-
-    return {
-        "id": event.get("id"),
-        "title": event.get("summary") or "(No title)",
-        "when": when,
-        "start": start_raw,
-        "end": end_raw,
-        "location": event.get("location") or "",
-        "description": event.get("description") or "",
-        "link": event.get("html_link"),
-    }
-
-
-def get_calendar_events(days: int = 7) -> list[dict]:
-    """Fetch upcoming events (raises when Calendar is not configured)."""
-    module = _calender_module()
-    if module is None:
-        raise RuntimeError("Calendar component unavailable")
-    return module.upcoming_events(days=days)
-
-
-def get_today_events() -> list[dict]:
-    """Fetch today's events."""
-    module = _calender_module()
-    if module is None:
-        raise RuntimeError("Calendar component unavailable")
-    return module.today_events()
-
-
-def refresh_calendar(days: int = 7) -> list[dict]:
-    """Refresh state.calendar_events; errors go into state.calendar_error."""
-    try:
-        events = get_calendar_events(days=days)
-    except Exception as exc:
-        with _state_lock:
-            state.calendar_events = []
-            state.calendar_error = str(exc)
-        return []
-    with _state_lock:
-        state.calendar_events = events
-        state.calendar_error = None
-    return events
+        events_view()
 
 
 # ---------------------------------------------------------------------------
 # Home Assistant
 # ---------------------------------------------------------------------------
-def _ha_module():
-    try:
-        import components
+@ui.page('/home-assistant')
+def home_assistant_page() -> None:
+    with shell('/home-assistant', 'Home Assistant', 'Live entity states'):
 
-        return components.ha
-    except Exception:
-        return None
+        @ui.refreshable
+        def entities_view() -> None:
+            with panel():
+                if gui.state.ha_error:
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('error_outline').style('color: #f87171')
+                        ui.label('Home Assistant is not available').classes(
+                            'text-base font-semibold text-white')
+                    ui.label(gui.state.ha_error).classes('text-sm text-grey-5')
+                    ui.label('Set HA_URL and HA_TOKEN in .env.').classes(
+                        'text-xs text-grey-6')
+                    return
 
+                if not gui.state.ha_entities:
+                    empty('No entities cached. Press Refresh.', 'home')
+                    return
 
-def _json_safe(value):
-    """Recursively convert values so they can be JSON/UI serialised."""
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(v) for v in value]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    return str(value)
+                domains = sorted({e['domain'] for e in gui.state.ha_entities.values()})
+                for domain in domains:
+                    rows = [
+                        (eid, ent)
+                        for eid, ent in gui.state.ha_entities.items()
+                        if ent['domain'] == domain
+                    ]
+                    with ui.expansion(
+                        f'{domain.replace("_", " ").title()} ({len(rows)})',
+                        icon=DOMAIN_ICONS.get(domain, 'devices'),
+                    ).classes('w-full'):
+                        for eid, entity in rows:
+                            entity_row(eid, entity, entities_view.refresh)
 
+        async def refresh() -> None:
+            ui.notify('Refreshing Home Assistant…', type='ongoing')
+            await run.io_bound(gui.refresh_home_assistant)
+            entities_view.refresh()
+            if gui.state.ha_error:
+                ui.notify(gui.state.ha_error, type='negative')
+            else:
+                ui.notify(f'{len(gui.state.ha_entities)} entities', type='positive')
 
-def _entity_to_dict(entity_id: str, entity) -> dict:
-    attributes = getattr(entity, "attributes", None) or {}
-    return {
-        "entity_id": getattr(entity, "entity_id", entity_id),
-        "name": attributes.get("friendly_name") or entity_id,
-        "state": getattr(entity, "state", None),
-        "domain": entity_id.split(".", 1)[0],
-        "attributes": _json_safe(dict(attributes)),
-    }
+        with ui.row().classes('w-full justify-end'):
+            ui.button('Refresh', icon='refresh', on_click=refresh).props('unelevated')
 
-
-def ha_status() -> dict:
-    """Ping Home Assistant. Returns {ok, connected, error}."""
-    module = _ha_module()
-    if module is None:
-        return {
-            "ok": False,
-            "connected": False,
-            "error": "Home Assistant component unavailable",
-        }
-    try:
-        with module.get_client() as client:
-            running = bool(client.check_api_running())
-        return {
-            "ok": running,
-            "connected": running,
-            "error": None if running else "Home Assistant API is not running",
-        }
-    except Exception as exc:
-        return {"ok": False, "connected": False, "error": str(exc)}
+        entities_view()
 
 
-def get_ha_entities() -> dict:
-    """Return {entity_id: {entity_id, name, state, domain, attributes}}."""
-    module = _ha_module()
-    if module is None:
-        raise RuntimeError("Home Assistant component unavailable")
-    groups = module.list_entities()
-    entities: dict[str, dict] = {}
-    for group in (groups or {}).values():
-        for entity_id, entity in (getattr(group, "entities", None) or {}).items():
-            entities[entity_id] = _entity_to_dict(entity_id, entity)
-    return entities
+def entity_row(entity_id: str, entity: dict, refresh) -> None:
+    state = str(entity.get('state') or 'unknown')
+    state_lower = state.lower()
+    if state_lower in {'on', 'open', 'playing', 'home', 'heat', 'cool'}:
+        color = 'green-5'
+    elif state_lower in {'unavailable', 'unknown'}:
+        color = 'red-5'
+    elif state_lower in {'off', 'closed', 'idle', 'paused'}:
+        color = 'grey-6'
+    else:
+        color = 'blue-5'
 
-
-def refresh_home_assistant() -> dict:
-    """Refresh state.ha_entities / ha_connected; never raises for network errors."""
-    status = ha_status()
-    if not status["connected"]:
-        with _state_lock:
-            state.ha_connected = False
-            state.ha_entities = {}
-            state.ha_error = status.get("error")
-        return {}
-    try:
-        entities = get_ha_entities()
-    except Exception as exc:
-        with _state_lock:
-            state.ha_connected = False
-            state.ha_entities = {}
-            state.ha_error = str(exc)
-        return {}
-    with _state_lock:
-        state.ha_connected = True
-        state.ha_entities = entities
-        state.ha_error = None
-    return entities
-
-
-def ha_toggle(entity_id: str) -> bool:
-    """Toggle an entity, then refresh the cached entity list."""
-    module = _ha_module()
-    if module is None:
-        raise RuntimeError("Home Assistant component unavailable")
-    result = module.toggle(entity_id)
-    refresh_home_assistant()
-    return result
-
-
-def ha_turn_on(entity_id: str) -> bool:
-    """Turn an entity on, then refresh the cached entity list."""
-    module = _ha_module()
-    if module is None:
-        raise RuntimeError("Home Assistant component unavailable")
-    result = module.turn_on(entity_id)
-    refresh_home_assistant()
-    return result
-
-
-def ha_turn_off(entity_id: str) -> bool:
-    """Turn an entity off, then refresh the cached entity list."""
-    module = _ha_module()
-    if module is None:
-        raise RuntimeError("Home Assistant component unavailable")
-    result = module.turn_off(entity_id)
-    refresh_home_assistant()
-    return result
-
-
-def ha_call_service(domain: str, service: str, entity_id: str | None = None, **data):
-    """Call any Home Assistant service, then refresh the cached entities."""
-    module = _ha_module()
-    if module is None:
-        raise RuntimeError("Home Assistant component unavailable")
-    result = module.trigger(domain, service, entity_id=entity_id, data=data or None)
-    refresh_home_assistant()
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Google Classroom
-# ---------------------------------------------------------------------------
-def _classroom_module():
-    try:
-        import components
-
-        return components.classroom
-    except Exception:
-        return None
-
-
-def _to_int(value, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _normalise_assignment(raw: dict) -> dict | None:
-    if not isinstance(raw, dict):
-        return None
-    name = (raw.get("name") or raw.get("title") or "Classroom assignment").strip()
-    class_name = raw.get("class", "") or ""
-    year = _to_int(raw.get("year"), 0)
-    month = _to_int(raw.get("month"), 0)
-    day = _to_int(raw.get("day"), 0)
-    hour = _to_int(raw.get("hour"), 11)
-    minute = _to_int(raw.get("minute"), 59)
-    period = (raw.get("period") or "pm").upper()
-
-    due_date = f"{year:04d}-{month:02d}-{day:02d}" if year and month and day else ""
-    return {
-        "title": name,
-        "class_name": class_name,
-        "display_title": f"{name} ({class_name})" if class_name else name,
-        "due_date": due_date,
-        "due_time": f"{hour}:{minute:02d} {period}",
-        "date_type": (raw.get("dateType") or "").lower(),
-        "type": (raw.get("type") or "").lower(),
-        "raw": raw,
-    }
-
-
-def load_classroom_feed() -> dict:
-    """Read task_manager_feed.json and normalise it."""
-    try:
-        with open(FEED_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except FileNotFoundError:
-        return {"last_updated": None, "assignments": []}
-    except Exception as exc:
-        return {"last_updated": None, "assignments": [], "error": str(exc)}
-
-    assignments = [
-        item
-        for item in (_normalise_assignment(a) for a in data.get("assignments", []))
-        if item is not None
-    ]
-    return {
-        "last_updated": data.get("last_updated"),
-        "assignments": assignments,
-    }
-
-
-def refresh_classroom_feed() -> list[dict]:
-    """Reload the classroom feed into state."""
-    feed = load_classroom_feed()
-    with _state_lock:
-        state.classroom_assignments = feed["assignments"]
-        state.classroom_last_updated = feed["last_updated"]
-        if feed.get("error"):
-            state.classroom_error = feed["error"]
-    return feed["assignments"]
-
-
-def classroom_is_running() -> bool:
-    """True while a scraper thread is active."""
-    return state.classroom_status == "running"
-
-
-def run_classroom_scraper(wait: bool = False) -> str:
-    """Run the Classroom scraper.
-
-    By default it runs in a background thread and returns "running" immediately.
-    Pass ``wait=True`` to block and return the final status.
-    """
-    module = _classroom_module()
-    if module is None:
-        with _state_lock:
-            state.classroom_status = "error"
-            state.classroom_error = "Classroom component unavailable"
-        return "error"
-    if classroom_is_running():
-        return "running"
-
-    def _job():
-        with _state_lock:
-            state.classroom_status = "running"
-            state.classroom_error = None
+    async def toggle() -> None:
         try:
-            module.scrape_classroom()
-            refresh_classroom_feed()
-            if not os.path.exists(FEED_FILE):
-                raise RuntimeError("Scraper finished but did not write a feed file")
-            with _state_lock:
-                state.classroom_status = "done"
-                state.classroom_error = None
+            await run.io_bound(gui.ha_toggle, entity_id)
         except Exception as exc:
-            with _state_lock:
-                state.classroom_status = "error"
-                state.classroom_error = str(exc)
+            ui.notify(str(exc), type='negative')
+            return
+        refresh()
 
-    if wait:
-        _job()
-        return state.classroom_status
-
-    threading.Thread(target=_job, daemon=True, name="nova-classroom").start()
-    return "running"
+    with ui.row().classes('w-full items-center gap-3 py-2 border-b border-white/5'):
+        ui.icon(DOMAIN_ICONS.get(entity['domain'], 'devices'),
+                size='1.1rem').style('color: #a5b4fc')
+        with ui.column().classes('flex-1 gap-0 min-w-0'):
+            ui.label(entity.get('name') or entity_id).classes('text-sm text-white')
+            ui.label(entity_id).classes('text-xs text-grey-6')
+        ui.badge(state, color=color).props('outline')
+        if entity['domain'] in TOGGLE_DOMAINS:
+            ui.button(icon='power_settings_new', on_click=toggle).props(
+                'flat round dense color=grey-5')
 
 
 # ---------------------------------------------------------------------------
-# Component status + aggregate refreshes
+# Classroom
 # ---------------------------------------------------------------------------
-def refresh_components() -> dict:
-    """Check every component and store the result in state.component_status."""
+@ui.page('/classroom')
+def classroom_page() -> None:
+    with shell('/classroom', 'Google Classroom', 'Assignments sync into Tasks'):
+
+        @ui.refreshable
+        def feed_view() -> None:
+            with panel():
+                with ui.row().classes('w-full items-center justify-between'):
+                    ui.label('Assignments').classes('text-lg font-semibold text-white')
+                    ui.label(
+                        f"Updated: {gui.state.classroom_last_updated or 'never'}"
+                    ).classes('text-xs text-grey-5')
+
+                assignments = [
+                    a for a in gui.state.classroom_assignments
+                    if a.get('type') != 'none'
+                ]
+                if not assignments:
+                    empty('No assignments yet. Run the scraper.', 'school')
+                for assignment in assignments:
+                    due = ' '.join(
+                        part for part in (assignment['due_date'], assignment['due_time'])
+                        if part
+                    )
+                    is_overdue = bool(assignment['due_date']) and (
+                        assignment['due_date'] < date.today().isoformat()
+                    )
+                    with ui.row().classes(
+                        'w-full items-start gap-3 py-3 border-b border-white/5'
+                    ):
+                        ui.icon('assignment', size='1.1rem').style(
+                            f'color: {accent_color()}').classes('mt-1')
+                        with ui.column().classes('flex-1 gap-0 min-w-0'):
+                            ui.label(assignment['display_title']).classes(
+                                'text-sm font-medium text-white')
+                            with ui.row().classes('items-center gap-2 mt-1'):
+                                ui.label(due or 'No due date').classes(
+                                    'text-xs ' + ('text-red-4' if is_overdue else 'text-grey-5')
+                                )
+                                if assignment['class_name']:
+                                    ui.badge(assignment['class_name'],
+                                             color='indigo-5').props('outline')
+
+        status_label = ui.label().classes('text-sm text-grey-5')
+        status_label.set_text(f'Scraper: {gui.state.classroom_status}')
+
+        def start_scrape() -> None:
+            if gui.classroom_is_running():
+                ui.notify('Scraper is already running', type='info')
+                return
+            status = gui.run_classroom_scraper()
+            if status == 'error':
+                ui.notify(gui.state.classroom_error or 'Scraper unavailable',
+                          type='negative')
+            else:
+                ui.notify('Scraper started in the background', type='ongoing')
+
+        def save_settings() -> None:
+            ui.navigate.to('/settings')
+
+        with ui.row().classes('w-full items-center justify-between gap-3'):
+            with ui.row().classes('items-center gap-3'):
+                ui.icon('science', size='1.1rem').style('color: #a5b4fc')
+                status_label
+            with ui.row().classes('gap-2'):
+                ui.button('Credentials', icon='key', on_click=save_settings).props(
+                    'flat color=grey')
+                ui.button('Run scraper', icon='play_arrow',
+                          on_click=start_scrape).props('unelevated')
+
+        feed_view()
+
+        last_status = {'value': gui.state.classroom_status}
+
+        def poll() -> None:
+            current = gui.state.classroom_status
+            status_label.set_text(f'Scraper: {current}')
+            if current != last_status['value']:
+                last_status['value'] = current
+                feed_view.refresh()
+                if current == 'done':
+                    ui.notify('Classroom feed updated', type='positive')
+                elif current == 'error':
+                    ui.notify(gui.state.classroom_error or 'Scraper failed',
+                              type='negative')
+
+        ui.timer(1.0, poll)
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+@ui.page('/settings')
+def settings_page() -> None:
+    with shell('/settings', 'Settings', 'Preferences and credentials'):
+        settings = gui.state.settings
+
+        def change_accent(event) -> None:
+            try:
+                gui.update_accent(event.value)
+            except ValueError as exc:
+                ui.notify(str(exc), type='negative')
+                return
+            ui.colors(primary=gui.ACCENT_COLORS[event.value])
+            ui.notify(f'Accent set to {event.value}', type='positive')
+            ui.timer(0.6, lambda: ui.navigate.reload(), once=True)
+
+        def change_scale(event) -> None:
+            factor = gui.update_scale(event.value)
+            ui.query('html').style(f'font-size: {factor * 100:.0f}%;')
+            ui.notify(f'Scale set to {factor:g}x', type='positive')
+
+        with panel():
+            ui.label('Appearance').classes('text-lg font-semibold text-white')
+            with ui.row().classes('w-full gap-4 flex-wrap'):
+                ui.select(
+                    list(gui.ACCENT_COLORS),
+                    value=settings.get('accent', 'Blue'),
+                    label='Accent colour',
+                    on_change=change_accent,
+                ).props('outlined dense').classes('w-48')
+                ui.select(
+                    {value: f'{value:g}x' for value in gui.SCALE_OPTIONS},
+                    value=float(settings.get('gui_scale') or 1.0),
+                    label='UI scale',
+                    on_change=change_scale,
+                ).props('outlined dense').classes('w-40')
+
+        with panel():
+            ui.label('ESP32').classes('text-lg font-semibold text-white')
+            ports = gui.list_serial_ports()
+            saved_port = settings.get('esp_port', '')
+            if saved_port and saved_port not in ports:
+                ports.insert(0, saved_port)
+            if not ports:
+                ports = ['(no ports found)']
+            default_port = saved_port if saved_port in ports else ports[0]
+
+            with ui.row().classes('w-full gap-3 flex-wrap items-end'):
+                port_select = ui.select(
+                    ports, value=default_port, label='Serial port',
+                ).props('outlined dense').classes('w-56')
+
+                def refresh_ports() -> None:
+                    found = gui.list_serial_ports()
+                    if saved_port and saved_port not in found:
+                        found.insert(0, saved_port)
+                    if not found:
+                        found = ['(no ports found)']
+                    port_select.set_options(
+                        found,
+                        value=saved_port if saved_port in found else found[0],
+                    )
+                    ui.notify(f'{len(found)} port(s) found')
+
+                def save_port() -> None:
+                    value = port_select.value or ''
+                    if value.startswith('('):
+                        ui.notify('No serial port selected', type='warning')
+                        return
+                    gui.update_esp_port(value)
+                    ui.notify('Serial port saved', type='positive')
+
+                ui.button('Refresh', icon='refresh', on_click=refresh_ports).props(
+                    'flat color=grey')
+                ui.button('Save', icon='save', on_click=save_port).props('unelevated')
+
+        with panel():
+            ui.label('Google Classroom').classes('text-lg font-semibold text-white')
+            ui.label(
+                'The email is stored in settings.json; the password goes to the '
+                'operating system keyring.'
+            ).classes('text-xs text-grey-6')
+
+            email_input = ui.input(
+                'Email', value=settings.get('classroom_email', ''),
+            ).props('outlined dense').classes('w-full max-w-lg')
+            password_input = ui.input(
+                'Password', password=True, password_toggle_button=True,
+                placeholder='Leave blank to keep the saved password',
+            ).props('outlined dense').classes('w-full max-w-lg')
+
+            async def save_credentials() -> None:
+                email = (email_input.value or '').strip()
+                if not email:
+                    ui.notify('Email is required', type='warning')
+                    return
+                try:
+                    await run.io_bound(
+                        gui.save_classroom_credentials,
+                        email,
+                        password_input.value or None,
+                    )
+                except Exception as exc:
+                    ui.notify(str(exc), type='negative')
+                    return
+                password_input.value = ''
+                ui.notify('Classroom credentials saved', type='positive')
+
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Save credentials', icon='save',
+                          on_click=save_credentials).props('unelevated')
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def main() -> None:
+    gui.init()
+    gui.refresh_local()
+
     try:
-        import components
-
-        status = components.components_status()
-    except Exception as exc:
-        status = {"error": str(exc)}
-    with _state_lock:
-        state.component_status = status
-    return status
-
-
-def refresh_all(days: int = 7) -> dict:
-    """Refresh tasks, calendar, Home Assistant, classroom feed and components."""
-    refresh_tasks()
-    list_serial_ports()
-    refresh_classroom_feed()
-    refresh_calendar(days=days)
-    refresh_home_assistant()
-    refresh_components()
-    return get_state()
+        ui.run(
+            title='Nova',
+            favicon='✨',
+            dark=True,
+            reload=False,
+            show=True,
+            port=8080,
+        )
+    except KeyboardInterrupt:
+        # Ctrl+C stops uvicorn; exit quietly instead of printing a traceback.
+        print('\nNova stopped.')
 
 
-def refresh_local() -> dict:
-    """Refresh only disk/local data (no network calls)."""
-    with _state_lock:
-        state.settings = load_settings()
-    refresh_tasks()
-    list_serial_ports()
-    refresh_classroom_feed()
-    return get_state()
+def nicegui_main() -> None:
+    """Start the UI (called from main.py)."""
+    return main()
 
 
-def get_state() -> dict:
-    """Plain-dict snapshot of everything (safe to hand to a UI/JSON)."""
-    with _state_lock:
-        return asdict(state)
-
-
-def get_dashboard() -> dict:
-    """Convenience bundle for a dashboard page."""
-    with _state_lock:
-        return {
-            "summary": dict(state.task_summary),
-            "due_today": [task_display(t) for t in state.due_today],
-            "overdue": [task_display(t) for t in state.overdue],
-            "calendar_events": [event_display(e) for e in state.calendar_events[:5]],
-            "calendar_error": state.calendar_error,
-            "ha_connected": state.ha_connected,
-            "ha_error": state.ha_error,
-            "classroom_assignments": list(state.classroom_assignments[:5]),
-            "classroom_last_updated": state.classroom_last_updated,
-            "classroom_status": state.classroom_status,
-        }
-
-
-# ---------------------------------------------------------------------------
-# Startup
-# ---------------------------------------------------------------------------
-def init(refresh_network: bool = False) -> dict:
-    """Initialise the database and local caches.
-
-    Pass ``refresh_network=True`` to also fetch Calendar and Home Assistant.
-    """
-    dbmgr.createTables()
-    with _state_lock:
-        state.settings = load_settings()
-    refresh_tasks()
-    list_serial_ports()
-    refresh_classroom_feed()
-    if refresh_network:
-        refresh_calendar()
-        refresh_home_assistant()
-        refresh_components()
-    return get_state()
-
-
-def nicegui_main():
-    """UI entry point used by main.py.
-
-    ``gui.py`` intentionally contains no UI.  Build your NiceGUI pages and
-    replace this body with your ``ui.run(...)`` call, using the variables and
-    functions above.
-    """
-    init()
-    print(
-        "\nNova backend is ready, but no UI is built yet.\n"
-        "Build your NiceGUI pages and start them from gui.nicegui_main().\n"
-        "See the gui module docstring and gui.VARIABLES for available data.\n"
-    )
-
-
-__all__ = [
-    "ACCENT_COLORS",
-    "BASE_DIR",
-    "DEFAULT_SETTINGS",
-    "FEED_FILE",
-    "SCALE_OPTIONS",
-    "SETTINGS_FILE",
-    "SETTINGS_KEYS",
-    "VARIABLES",
-    "NovaState",
-    "state",
-    "accent_color",
-    "add_task",
-    "classroom_is_running",
-    "clear_completed_tasks",
-    "complete_task",
-    "delete_task",
-    "due_today",
-    "event_display",
-    "format_task_due",
-    "get_calendar_events",
-    "get_classroom_credentials",
-    "get_dashboard",
-    "get_ha_entities",
-    "get_setting",
-    "get_state",
-    "get_task",
-    "get_today_events",
-    "ha_call_service",
-    "ha_status",
-    "ha_toggle",
-    "ha_turn_off",
-    "ha_turn_on",
-    "init",
-    "list_serial_ports",
-    "list_tasks",
-    "load_classroom_feed",
-    "load_settings",
-    "nicegui_main",
-    "overdue_tasks",
-    "refresh_all",
-    "refresh_calendar",
-    "refresh_classroom_feed",
-    "refresh_components",
-    "refresh_home_assistant",
-    "refresh_local",
-    "refresh_tasks",
-    "reopen_task",
-    "run_classroom_scraper",
-    "save_classroom_credentials",
-    "save_settings",
-    "task_display",
-    "task_status_icon",
-    "task_summary",
-    "task_to_dict",
-    "update_accent",
-    "update_classroom_email",
-    "update_esp_port",
-    "update_scale",
-    "update_task",
-]
-
-
-if __name__ == "__main__":
-    import pprint
-
-    pprint.pprint(init())
+if __name__ == '__main__':
+    main()
