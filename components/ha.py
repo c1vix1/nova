@@ -40,6 +40,17 @@ def list_entities():
         return client.get_entities()
 
 
+def list_services():
+    """Return {domain: [service, ...]} for every service Home Assistant exposes."""
+    with get_client() as client:
+        domains = client.get_domains()
+    out = {}
+    for domain_id, domain in (domains or {}).items():
+        services = getattr(domain, "services", None) or {}
+        out[domain_id] = sorted(services.keys())
+    return out
+
+
 def get_flat_entities():
     """Return a flat dict of entity_id -> Entity across all groups."""
     out = {}
@@ -49,8 +60,8 @@ def get_flat_entities():
         return out
     for group in (groups or {}).values():
         ents = getattr(group, "entities", None) or {}
-        for eid, ent in ents.items():
-            out[eid] = ent
+        for key, ent in ents.items():
+            out[getattr(ent, "entity_id", None) or key] = ent
     return out
 
 
@@ -62,7 +73,10 @@ def get_entity(entity_id):
 def get_state(entity_id):
     with get_client() as client:
         entity = client.get_entity(entity_id=entity_id)
-        return entity.state if entity is not None else None
+        if entity is None:
+            return None
+        state = getattr(entity, "state", None)
+        return getattr(state, "state", state)
 
 
 def trigger(domain, service, entity_id=None, data=None):

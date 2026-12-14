@@ -20,18 +20,20 @@ Live state
     state.ha_connected             bool   Home Assistant reachable
     state.ha_error                 str    last HA error (or None)
     state.classroom_assignments    list   normalised classroom assignments
-    state.classroom_last_updated   str    timestamp from the feed file
+    state.classroom_last_updated   str    timestamp of the last scrape
     state.classroom_status         str    idle | running | done | error
     state.classroom_error          str    last scrape error (or None)
     state.serial_ports             list   available serial port names
     state.component_status         dict   result of components_status()
+    state.device                   dict   BLE link status written by blelink.py
+    state.device_revision          int    increments when device payloads change
 
 Typical UI flow
 ---------------
     import guiapi as gui
 
     gui.init()                  # DB + local caches, no network
-    gui.refresh_all()           # tasks + calendar + HA + classroom feed
+    gui.refresh_all()           # tasks + calendar + HA + classroom assignments
 
     gui.add_task("Essay", due_date="2026-12-05", due_time="11:59 PM")
     gui.complete_task(task_id)
@@ -46,6 +48,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 import threading
 from dataclasses import asdict, dataclass, field
@@ -61,7 +64,7 @@ if PROJECT_DIR not in sys.path:
 
 BASE_DIR = PROJECT_DIR
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-FEED_FILE = os.path.join(BASE_DIR, "task_manager_feed.json")
+CLASSES_FILE = os.path.join(BASE_DIR, "components", "classes.json")
 
 CLASSROOM_SERVICE = "component.classroom"
 
@@ -71,6 +74,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "accent": "Blue",
     "theme": "dark",
     "classroom_email": "",
+    "class_aliases": {},
+    # ESP32 / BLE display link
+    "device_name": "Nova",
+    "device_ble_enabled": False,
+    "device_refresh_seconds": 900,
+    "device_chunk_bytes": 0,
+    "device_token": "",
+    "device_ha_entities": [],
 }
 
 ACCENT_COLORS: dict[str, str] = {
@@ -95,20 +106,30 @@ VARIABLES: dict[str, str] = {
     "ha_entities": "Home Assistant entities keyed by entity_id.",
     "ha_connected": "True when Home Assistant responded to a check.",
     "ha_error": "Last Home Assistant error message, or None.",
-    "classroom_assignments": "Assignments from task_manager_feed.json.",
-    "classroom_last_updated": "Timestamp from the classroom feed.",
+    "classroom_assignments": "Assignments read from the SQLite assignments table.",
+    "classroom_last_updated": "Timestamp of the last Classroom scrape (SQLite meta).",
     "classroom_status": "idle | running | done | error.",
     "classroom_error": "Last classroom scraper error, or None.",
     "serial_ports": "Serial ports currently available.",
     "component_status": "Result of components.components_status().",
+    "device": "BLE link status written by blelink.py (state, errors, counters).",
+    "device_revision": "Increments whenever the device payload content changes.",
+    "device_session": "Random id for this server run (revision resets with it).",
 }
 
 SETTINGS_KEYS: dict[str, str] = {
-    "esp_port": "Selected ESP32 serial port (e.g. COM3).",
+    "esp_port": "Selected ESP32 serial port (legacy USB transport).",
     "gui_scale": "UI scale factor (0.8 - 2.0).",
     "accent": "Accent colour name (key of ACCENT_COLORS).",
     "theme": "dark or light.",
     "classroom_email": "Google Classroom account email.",
+    "class_aliases": "Short display names keyed by full Google Classroom course name.",
+    "device_name": "BLE name the display advertises (default Nova).",
+    "device_ble_enabled": "True to run the BLE central/push loop.",
+    "device_refresh_seconds": "Seconds between full snapshot pushes (60-86400).",
+    "device_chunk_bytes": "ATT write size override (0 = auto from MTU).",
+    "device_token": "Bearer token for the HTTP device reference API.",
+    "device_ha_entities": "Optional list of Home Assistant entity ids for the display.",
 }
 
 # ---------------------------------------------------------------------------
@@ -119,6 +140,8 @@ from taskmgr.manager import manager as _tasks  # noqa: E402
 from taskmgr.task import Task  # noqa: E402
 
 _state_lock = threading.RLock()
+_device_link = None
+_device_fingerprint = ""
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +165,9 @@ class NovaState:
     classroom_error: str | None = None
     serial_ports: list = field(default_factory=list)
     component_status: dict = field(default_factory=dict)
+    device: dict = field(default_factory=dict)
+    device_revision: int = 0
+    device_session: str = field(default_factory=lambda: secrets.token_hex(4))
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +293,219 @@ def list_serial_ports() -> list[str]:
     with _state_lock:
         state.serial_ports = ports
     return ports
+
+
+# ---------------------------------------------------------------------------
+# ESP32 device link (Nova Device Protocol v1)
+# ---------------------------------------------------------------------------
+def device_source() -> dict:
+    """Return a consistent, shallow copy of the data the device payload needs."""
+    with _state_lock:
+        return {
+            "settings": dict(state.settings),
+            "tasks": [
+                task.to_dict() if hasattr(task, "to_dict") else dict(task)
+                for task in state.tasks
+            ],
+            "task_summary": dict(state.task_summary),
+            "calendar_events": [dict(event) for event in state.calendar_events],
+            "calendar_error": state.calendar_error,
+            "ha_entities": dict(state.ha_entities),
+            "ha_connected": state.ha_connected,
+            "ha_error": state.ha_error,
+            "classroom_assignments": [
+                dict(assignment) for assignment in state.classroom_assignments
+            ],
+            "classroom_last_updated": state.classroom_last_updated,
+            "classroom_status": state.classroom_status,
+            "classroom_error": state.classroom_error,
+            "component_status": dict(state.component_status),
+            "revision": state.device_revision,
+            "session": state.device_session,
+        }
+
+
+def device_revision_for(fingerprint: str) -> int:
+    """Bump and return the device revision when payload content changes."""
+    global _device_fingerprint
+    with _state_lock:
+        if fingerprint and fingerprint != _device_fingerprint:
+            _device_fingerprint = fingerprint
+            state.device_revision += 1
+        return state.device_revision
+
+
+def update_device_status(**fields) -> dict:
+    """Merge BLE link status into ``state.device`` (called by blelink.py)."""
+    with _state_lock:
+        merged = dict(state.device)
+        merged.update(fields)
+        merged["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        state.device = merged
+        return dict(merged)
+
+
+def device_status() -> dict:
+    """Return the BLE link status enriched with settings and capabilities."""
+    import importlib.util
+
+    with _state_lock:
+        status = dict(state.device)
+        enabled = bool(state.settings.get("device_ble_enabled"))
+        name = state.settings.get("device_name") or "Nova"
+        refresh = state.settings.get("device_refresh_seconds") or 900
+        revision = state.device_revision
+        session = state.device_session
+
+    try:
+        refresh = int(refresh)
+    except (TypeError, ValueError):
+        refresh = 900
+
+    status.setdefault("state", "starting" if enabled else "disabled")
+    status["enabled"] = enabled
+    status["device_name"] = name
+    status["refresh_seconds"] = refresh
+    status["revision"] = revision
+    status["session"] = session
+    status["protocol"] = 1
+    try:
+        status["bleak_installed"] = importlib.util.find_spec("bleak") is not None
+    except Exception:
+        status["bleak_installed"] = False
+    try:
+        import deviceapi
+
+        status["http_base"] = deviceapi.local_base_url()
+        status["service_uuid"] = deviceapi.SERVICE_UUID
+    except Exception:
+        status["http_base"] = ""
+        status["service_uuid"] = ""
+    return status
+
+
+def device_token() -> str:
+    """Return the HTTP device token, creating one on first use."""
+    token = (get_setting("device_token") or "").strip()
+    if not token:
+        token = secrets.token_urlsafe(24)
+        save_settings(device_token=token)
+    return token
+
+
+def device_http_base() -> str:
+    """LAN URL of the HTTP reference API."""
+    try:
+        import deviceapi
+
+        return deviceapi.local_base_url()
+    except Exception:
+        return "http://127.0.0.1:8080"
+
+
+def device_snapshot() -> dict:
+    """Build and return the full NDP/1 snapshot (sections + metadata)."""
+    import deviceapi
+
+    return deviceapi.build_snapshot()
+
+
+def device_dispatch(request) -> dict:
+    """Dispatch one display action (task complete/reopen, HA toggle, ...)."""
+    import deviceapi
+
+    return deviceapi.dispatch_action(request)
+
+
+def update_device_settings(**changes) -> dict:
+    """Validate and persist ESP32/BLE display settings."""
+    allowed = {
+        "device_name",
+        "device_ble_enabled",
+        "device_refresh_seconds",
+        "device_chunk_bytes",
+        "device_ha_entities",
+    }
+    clean: dict = {}
+    for key, value in changes.items():
+        if key not in allowed:
+            continue
+        if key == "device_name":
+            clean[key] = (str(value).strip() or "Nova")[:24]
+        elif key == "device_ble_enabled":
+            clean[key] = bool(value)
+        elif key == "device_refresh_seconds":
+            clean[key] = max(60, min(86400, int(value)))
+        elif key == "device_chunk_bytes":
+            clean[key] = max(0, min(512, int(value)))
+        elif key == "device_ha_entities":
+            entries = value if isinstance(value, (list, tuple)) else []
+            clean[key] = [str(item).strip() for item in entries if str(item).strip()][:24]
+
+    settings = save_settings(**clean)
+
+    if "device_ble_enabled" in clean:
+        enabled = bool(clean["device_ble_enabled"])
+        update_device_status(
+            state="starting" if enabled else "disabled",
+            connected=False,
+            pushing=False,
+            error=None,
+        )
+        if enabled:
+            start_device_link()
+
+    link = _device_link
+    if link is not None and (
+        "device_name" in clean or "device_ble_enabled" in clean
+    ):
+        link.request_reconnect()
+    return settings
+
+
+def start_device_link():
+    """Start the BLE worker thread (idempotent)."""
+    global _device_link
+    if _device_link is None:
+        import blelink
+
+        _device_link = blelink.BleLink()
+    if not _device_link.running:
+        _device_link.start()
+    return _device_link
+
+
+def stop_device_link() -> None:
+    """Stop the BLE worker thread."""
+    global _device_link
+    if _device_link is not None:
+        _device_link.stop()
+        _device_link = None
+
+
+def device_link():
+    """Return the live BleLink object, or None when it was never started."""
+    return _device_link
+
+
+def push_device_snapshot() -> bool:
+    """Ask the BLE worker to push a fresh snapshot as soon as it can."""
+    link = _device_link
+    if link is None or not link.running:
+        link = start_device_link()
+    if link is None:
+        return False
+    return link.request_push()
+
+
+def reconnect_device() -> bool:
+    """Drop the current BLE session and let the worker retry."""
+    link = _device_link
+    if link is None or not link.running:
+        link = start_device_link()
+    if link is None:
+        return False
+    return link.request_reconnect()
 
 
 # ---------------------------------------------------------------------------
@@ -514,13 +753,29 @@ def _json_safe(value):
 
 
 def _entity_to_dict(entity_id: str, entity) -> dict:
-    attributes = getattr(entity, "attributes", None) or {}
+    """Normalise a homeassistant_api Entity (whose ``state`` is a State model)."""
+    state_obj = getattr(entity, "state", None)
+    if isinstance(state_obj, str):
+        state_value = state_obj
+        attributes = getattr(entity, "attributes", None) or {}
+    else:
+        state_value = getattr(state_obj, "state", None)
+        if state_value is None and state_obj is not None:
+            state_value = str(state_obj)
+        attributes = getattr(state_obj, "attributes", None)
+        if attributes is None:
+            attributes = getattr(entity, "attributes", None) or {}
+    if not isinstance(attributes, dict):
+        try:
+            attributes = dict(attributes)
+        except Exception:
+            attributes = {}
     return {
         "entity_id": getattr(entity, "entity_id", entity_id),
         "name": attributes.get("friendly_name") or entity_id,
-        "state": getattr(entity, "state", None),
+        "state": state_value,
         "domain": entity_id.split(".", 1)[0],
-        "attributes": _json_safe(dict(attributes)),
+        "attributes": _json_safe(attributes),
     }
 
 
@@ -553,9 +808,19 @@ def get_ha_entities() -> dict:
     groups = module.list_entities()
     entities: dict[str, dict] = {}
     for group in (groups or {}).values():
-        for entity_id, entity in (getattr(group, "entities", None) or {}).items():
+        for key, entity in (getattr(group, "entities", None) or {}).items():
+            # Entity groups are keyed by slug, so prefer the real entity_id.
+            entity_id = getattr(entity, "entity_id", None) or key
             entities[entity_id] = _entity_to_dict(entity_id, entity)
     return entities
+
+
+def ha_services() -> dict[str, list[str]]:
+    """Return ``{domain: [service, ...]}`` from Home Assistant."""
+    module = _ha_module()
+    if module is None:
+        raise RuntimeError("Home Assistant component unavailable")
+    return module.list_services()
 
 
 def refresh_home_assistant() -> dict:
@@ -613,11 +878,18 @@ def ha_turn_off(entity_id: str) -> bool:
 
 
 def ha_call_service(domain: str, service: str, entity_id: str | None = None, **data):
-    """Call any Home Assistant service, then refresh the cached entities."""
+    """Call any Home Assistant service, then refresh the cached entities.
+
+    ``data`` is passed straight through as service data, so callers can use
+    attributes such as ``brightness_pct``, ``temperature`` or ``rgb_color``.
+    """
     module = _ha_module()
     if module is None:
         raise RuntimeError("Home Assistant component unavailable")
-    result = module.trigger(domain, service, entity_id=entity_id, data=data or None)
+    payload = dict(data or {})
+    if entity_id:
+        payload["entity_id"] = entity_id
+    result = module.trigger(domain, service, data=payload)
     refresh_home_assistant()
     return result
 
@@ -641,11 +913,94 @@ def _to_int(value, default: int = 0) -> int:
         return default
 
 
-def _normalise_assignment(raw: dict) -> dict | None:
+def get_class_aliases() -> dict[str, str]:
+    """Return the saved ``{full class name: alias}`` mapping."""
+    raw = load_settings().get("class_aliases") or {}
+    if not isinstance(raw, dict):
+        return {}
+    aliases: dict[str, str] = {}
+    for name, alias in raw.items():
+        name = str(name or "").strip()
+        alias = str(alias or "").strip()
+        if name and alias:
+            aliases[name] = alias
+    return aliases
+
+
+def update_class_aliases(aliases: dict | None) -> dict[str, str]:
+    """Replace the alias mapping (entries without an alias are dropped)."""
+    clean: dict[str, str] = {}
+    for name, alias in (aliases or {}).items():
+        name = str(name or "").strip()
+        alias = str(alias or "").strip()
+        if name and alias:
+            clean[name] = alias
+    save_settings(class_aliases=clean)
+    return clean
+
+
+def set_class_alias(class_name: str, alias: str | None) -> dict[str, str]:
+    """Set (or clear, when ``alias`` is blank) one class alias."""
+    class_name = (class_name or "").strip()
+    if not class_name:
+        raise ValueError("Class name is required")
+    aliases = get_class_aliases()
+    alias = (alias or "").strip()
+    if alias:
+        aliases[class_name] = alias
+    else:
+        aliases.pop(class_name, None)
+    return update_class_aliases(aliases)
+
+
+def class_display_name(class_name: str | None) -> str:
+    """Return the alias for ``class_name`` when one is configured."""
+    name = (class_name or "").strip()
+    if not name:
+        return ""
+    return get_class_aliases().get(name, name)
+
+
+def classroom_classes() -> list[str]:
+    """Known course names: classes.json, configured aliases, and the feed."""
+    names: list[str] = []
+
+    def _add(value) -> None:
+        value = str(value or "").strip()
+        if value and value not in names:
+            names.append(value)
+
+    try:
+        with open(CLASSES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        entries = data.get("classes", []) if isinstance(data, dict) else data
+        for entry in entries or []:
+            _add(entry)
+    except Exception:
+        pass
+
+    for name in get_class_aliases():
+        _add(name)
+
+    with _state_lock:
+        assignments = list(state.classroom_assignments)
+    for assignment in assignments:
+        full = assignment.get("class_full")
+        if full:
+            _add(full)
+        else:
+            _add(assignment.get("class_name"))
+
+    return names
+
+
+def _normalise_assignment(raw: dict, aliases: dict | None = None) -> dict | None:
     if not isinstance(raw, dict):
         return None
     name = (raw.get("name") or raw.get("title") or "Classroom assignment").strip()
-    class_name = raw.get("class", "") or ""
+    class_full = (raw.get("class_full") or raw.get("class") or "").strip()
+    alias_map = aliases if aliases is not None else get_class_aliases()
+    class_name = alias_map.get(class_full, class_full) if class_full else ""
     year = _to_int(raw.get("year"), 0)
     month = _to_int(raw.get("month"), 0)
     day = _to_int(raw.get("day"), 0)
@@ -657,6 +1012,7 @@ def _normalise_assignment(raw: dict) -> dict | None:
     return {
         "title": name,
         "class_name": class_name,
+        "class_full": class_full,
         "display_title": f"{name} ({class_name})" if class_name else name,
         "due_date": due_date,
         "due_time": f"{hour}:{minute:02d} {period}",
@@ -666,29 +1022,65 @@ def _normalise_assignment(raw: dict) -> dict | None:
     }
 
 
+def _row_fallback_raw(row: dict) -> dict:
+    """Rebuild a parsed-assignment dict when the stored ``raw`` JSON is unusable."""
+    due_date = str(row.get("due_date") or "")
+    year = month = day = 0
+    parts = due_date.split("-")
+    if len(parts) == 3:
+        year, month, day = (_to_int(part) for part in parts)
+    hour, minute, period = 11, 59, "PM"
+    pieces = str(row.get("due_time") or "").strip().split()
+    if len(pieces) == 2 and ":" in pieces[0]:
+        hour, minute = (_to_int(part) for part in pieces[0].split(":", 1))
+        period = pieces[1].upper()
+    class_name = (row.get("class_name") or "").strip()
+    return {
+        "name": row.get("title") or "Classroom assignment",
+        "class": class_name,
+        "class_full": class_name,
+        "type": row.get("type") or "",
+        "dateType": "",
+        "year": year,
+        "month": month,
+        "day": day,
+        "hour": hour,
+        "minute": minute,
+        "period": period,
+    }
+
+
 def load_classroom_feed() -> dict:
-    """Read task_manager_feed.json and normalise it."""
+    """Read classroom assignments from SQLite and normalise them."""
     try:
-        with open(FEED_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except FileNotFoundError:
-        return {"last_updated": None, "assignments": []}
+        import dbmgr
+
+        rows = dbmgr.get_assignments()
+        last_updated = dbmgr.get_meta("classroom_last_updated")
     except Exception as exc:
         return {"last_updated": None, "assignments": [], "error": str(exc)}
 
-    assignments = [
-        item
-        for item in (_normalise_assignment(a) for a in data.get("assignments", []))
-        if item is not None
-    ]
+    aliases = get_class_aliases()
+    assignments = []
+    for row in rows:
+        raw = None
+        try:
+            raw = json.loads(row.get("raw") or "")
+        except Exception:
+            raw = None
+        if not isinstance(raw, dict):
+            raw = _row_fallback_raw(row)
+        item = _normalise_assignment(raw, aliases)
+        if item is not None:
+            assignments.append(item)
     return {
-        "last_updated": data.get("last_updated"),
+        "last_updated": last_updated,
         "assignments": assignments,
     }
 
 
 def refresh_classroom_feed() -> list[dict]:
-    """Reload the classroom feed into state."""
+    """Reload classroom assignments from SQLite into state."""
     feed = load_classroom_feed()
     with _state_lock:
         state.classroom_assignments = feed["assignments"]
@@ -723,10 +1115,12 @@ def run_classroom_scraper(wait: bool = False) -> str:
             state.classroom_status = "running"
             state.classroom_error = None
         try:
-            module.scrape_classroom()
+            result = module.scrape_classroom()
             refresh_classroom_feed()
-            if not os.path.exists(FEED_FILE):
-                raise RuntimeError("Scraper finished but did not write a feed file")
+            if result is None:
+                raise RuntimeError(
+                    "Classroom scraper failed; check the server log for details"
+                )
             with _state_lock:
                 state.classroom_status = "done"
                 state.classroom_error = None
@@ -760,7 +1154,7 @@ def refresh_components() -> dict:
 
 
 def refresh_all(days: int = 7) -> dict:
-    """Refresh tasks, calendar, Home Assistant, classroom feed and components."""
+    """Refresh tasks, calendar, Home Assistant, classroom assignments and components."""
     refresh_tasks()
     list_serial_ports()
     refresh_classroom_feed()
@@ -814,6 +1208,8 @@ def init(refresh_network: bool = False) -> dict:
     dbmgr.createTables()
     with _state_lock:
         state.settings = load_settings()
+    if not (get_setting("device_token") or "").strip():
+        save_settings(device_token=secrets.token_urlsafe(24))
     refresh_tasks()
     list_serial_ports()
     refresh_classroom_feed()
@@ -844,13 +1240,28 @@ __all__ = [
     "accent_color",
     "add_task",
     "classroom_is_running",
+    "device_dispatch",
+    "device_http_base",
+    "device_link",
+    "device_snapshot",
+    "device_source",
+    "device_status",
+    "device_token",
+    "push_device_snapshot",
+    "reconnect_device",
+    "start_device_link",
+    "stop_device_link",
+    "update_device_settings",
     "clear_completed_tasks",
+    "class_display_name",
+    "classroom_classes",
     "complete_task",
     "delete_task",
     "due_today",
     "event_display",
     "format_task_due",
     "get_calendar_events",
+    "get_class_aliases",
     "get_classroom_credentials",
     "get_dashboard",
     "get_ha_entities",
@@ -859,6 +1270,7 @@ __all__ = [
     "get_task",
     "get_today_events",
     "ha_call_service",
+    "ha_services",
     "ha_status",
     "ha_toggle",
     "ha_turn_off",
@@ -881,11 +1293,13 @@ __all__ = [
     "run_classroom_scraper",
     "save_classroom_credentials",
     "save_settings",
+    "set_class_alias",
     "task_display",
     "task_status_icon",
     "task_summary",
     "task_to_dict",
     "update_accent",
+    "update_class_aliases",
     "update_classroom_email",
     "update_esp_port",
     "update_scale",

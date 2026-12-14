@@ -1,22 +1,23 @@
+import datetime as dt
+import hashlib
 import json
 import os
 import re
 import sys
-import threading
 import time
+
+import keyring
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
-import keyring
-import re
-import datetime as dt
 
 load_dotenv()
 
 # Configuration constants
-FEED_FILE = "task_manager_feed.json"
 USER_DATA_DIR = "./.playwright_profile" 
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
 
 def _load_classroom_credentials():
@@ -45,26 +46,93 @@ def _load_classroom_credentials():
 
 STUDENT_EMAIL, STUDENT_PASSWORD = _load_classroom_credentials()
 
-# Load json files
-with open("./components/classes.json", "r", encoding="utf-8") as file:
-    classList = json.load(file)
-classes = classList["classes"]
+# Load json files. classes.json is local/git-ignored, so fall back to the
+# committed template when it has not been created yet.
+CLASSES_FILE = os.path.join(BASE_DIR, "components", "classes.json")
+CLASSES_EXAMPLE_FILE = os.path.join(BASE_DIR, "components", "classes.json.example")
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 
 
-file_lock = threading.Lock()
+def _load_classes():
+    for path in (CLASSES_FILE, CLASSES_EXAMPLE_FILE):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as file:
+                return json.load(file).get("classes", [])
+        except Exception as exc:
+            print(f"[Nova Classroom] Could not read {path}: {exc}")
+    return []
 
-def write(data_dict):
-  with file_lock:
+
+classes = _load_classes()
+
+
+def load_class_aliases():
+    """Read {full course name: short alias} from settings.json."""
     try:
-      with open(FEED_FILE, "w", encoding="utf-8") as f:
-        json.dump(data_dict, f, indent=4)
-      print(f"[Nova Classroom] Successfully updated {FEED_FILE}")
-    except Exception as e:
-      print(f"[Nova Classroom] Error writing to JSON feed: {e}")
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            settings = json.load(f) or {}
+    except Exception:
+        return {}
+    aliases = settings.get("class_aliases") or {}
+    if not isinstance(aliases, dict):
+        return {}
+    return {
+        str(name).strip(): str(alias).strip()
+        for name, alias in aliases.items()
+        if str(name).strip() and str(alias).strip()
+    }
+
+
+def _to_int(value, default=0):
+  try:
+    return int(value)
+  except (TypeError, ValueError):
+    return default
+
+
+def _assignment_id(assignment):
+  """Stable id for an assignment so repeated writes update instead of duplicate."""
+  key = "|".join(
+      str(assignment.get(field, ""))
+      for field in ("type", "name", "class_full", "dateType", "year", "month", "day")
+  )
+  return hashlib.sha1(key.encode("utf-8")).hexdigest()
+
+
+def save_assignments(assignments):
+  """Write parsed assignments straight to the SQLite ``assignments`` table."""
+  import dbmgr
+
+  rows = []
+  for assignment in assignments or []:
+    year = _to_int(assignment.get("year"), dt.date.today().year)
+    month = _to_int(assignment.get("month"), 1)
+    day = _to_int(assignment.get("day"), 1)
+    hour = _to_int(assignment.get("hour"), 11)
+    minute = _to_int(assignment.get("minute"), 59)
+    period = (assignment.get("period") or "pm").upper()
+    rows.append(
+        {
+            "id": _assignment_id(assignment),
+            "title": (assignment.get("name") or "Classroom assignment").strip(),
+            "class_name": (assignment.get("class") or "").strip(),
+            "due_date": f"{year:04d}-{month:02d}-{day:02d}",
+            "due_time": f"{hour}:{minute:02d} {period}",
+            "type": (assignment.get("type") or "").lower(),
+            "raw": json.dumps(assignment, ensure_ascii=False),
+        }
+    )
+
+  dbmgr.replace_assignments(rows, updated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+  print(f"[Nova Classroom] Saved {len(rows)} assignments to SQLite")
+  return len(rows)
 
 
 def parse(raw):
   tasks = []
+  aliases = load_class_aliases()
   print("Check 1")
   print(raw)
   print("Check 1 Finsh")
@@ -86,18 +154,19 @@ def parse(raw):
     taskRaw=raw[i]
     type = taskRaw["type"]
     infobar = taskRaw["raw_text"]
-    task = {"name":"NONPROCESS","class":"ERROR","dateType":"ERROR","year":1101,"month":10,"day":1,"hour":11,"minute":59,"period":"pm"}
+    task = {"name":"NONPROCESS","class":"ERROR","class_full":"","dateType":"ERROR","year":1101,"month":10,"day":1,"hour":11,"minute":59,"period":"pm"}
     infobar = re.sub(r"\\(?:[nrtbfv\\'\"0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})","",infobar)
     infobar = re.sub(r"\n", "", infobar)
     if not taskRaw:
       tasks = [{"name":"Nothing Today","class":"SYSTEM","dateType":"posted","year":todayYear,"month":todayMonth,"day":todayDay,"hour":11,"minute":59,"period":"pm"}]
       return tasks
     infobar = infobar.lstrip(type)
+    classAssigned = ""
     for e in classes:
       match = re.findall(e,infobar)
       if match:
-        classAssigned = match[0]
-        infobar = re.sub(classAssigned,"",infobar)
+        classAssigned = e
+        infobar = infobar.replace(match[0], "", 1)
         break
     print(f"Class Assigned: {classAssigned}")
     for t in exclusionKeywords:
@@ -197,7 +266,8 @@ def parse(raw):
     period = "pm"
 
     task["type"] = type
-    task["class"] = classAssigned
+    task["class"] = aliases.get(classAssigned, classAssigned)
+    task["class_full"] = classAssigned
     task["name"] = infobar
     task["dateType"] = datetype
     task["day"] = day
@@ -380,12 +450,6 @@ def scrape_classroom():
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from taskmgr.manager import manager as _task_manager
 
-        def _to_int(v, default=1):
-            try:
-                return int(v)
-            except (TypeError, ValueError):
-                return default
-
         for a in assignments or []:
             if not isinstance(a, dict):
                 continue
@@ -393,8 +457,11 @@ def scrape_classroom():
                 continue
             name = (a.get("name") or "Classroom assignment").strip()
             class_name = a.get("class", "") or ""
+            class_full = a.get("class_full") or class_name
             title = name if not class_name else f"{name} ({class_name})"
-            desc = f"Class: {class_name}"
+            desc = f"Class: {class_name}" if class_name else "Class: (none)"
+            if class_full and class_full != class_name:
+                desc += f"\nFull: {class_full}"
             year = _to_int(a.get("year"), dt.date.today().year)
             month = _to_int(a.get("month"), 1)
             day = _to_int(a.get("day"), 1)
@@ -403,10 +470,17 @@ def scrape_classroom():
             minute = _to_int(a.get("minute"), 59)
             period = (a.get("period") or "pm").upper()
             due_time = f"{hour}:{minute:02d} {period}"
-            # Skip duplicates
+            # Skip duplicates, including tasks synced before an alias existed.
             existing = [
                 t for t in _task_manager.list()
-                if t.title == title and t.due_date == due_date
+                if t.due_date == due_date and (
+                    t.title == title
+                    or (
+                        name in (t.title or "")
+                        and bool(class_full)
+                        and class_full in (t.description or "")
+                    )
+                )
             ]
             if existing:
                 continue
@@ -420,20 +494,15 @@ def scrape_classroom():
     except Exception as e:
         print(f"[Nova Classroom] Task sync error: {e}")
 
-    if not assignments:
-      assignments = [{
-          "type": "none",
-          "title": "No pending assignments found",
-          "due": "None",
-      }]
+    # Persist the assignment list straight to SQLite (no JSON feed).
+    try:
+        save_assignments(assignments)
+    except Exception as e:
+        print(f"[Nova Classroom] Could not write assignments to SQLite: {e}")
+        return None
 
-    data = {
-        "last_updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "assignments": assignments,
-    }
-
-    write(data)
-    print(f"[Nova Classroom] Successfully scraped {len(assignments)} tasks.")
+    print(f"[Nova Classroom] Successfully scraped {len(assignments)} assignments.")
+    return assignments
 
   except Exception as e:
     print(f"[Nova Classroom] Error during scraping or login: {e}")
@@ -442,6 +511,7 @@ def scrape_classroom():
       print("[Nova Classroom] Saved debug screenshot to 'error_screenshot.png'.")
     except Exception:
       pass
+    return None
   finally:
     try:
       context.close()

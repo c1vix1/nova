@@ -35,6 +35,9 @@ for task in gui.state.tasks:
 | `classroom_error` | `str \| None` | Last scraper error. |
 | `serial_ports` | `list[str]` | Available serial ports. |
 | `component_status` | `dict` | Result of `components.components_status()`. |
+| `device` | `dict` | BLE link status (`state`, `connected`, `last_push`, `error`, …). |
+| `device_revision` | `int` | Increments when the ESP32 payload changes. |
+| `device_session` | `str` | Random id for this server run (resets the revision). |
 
 `gui.get_state()` returns the whole state as a plain dict.
 `gui.get_dashboard()` returns a ready-made dashboard bundle.
@@ -43,11 +46,18 @@ for task in gui.state.tasks:
 
 | Key | Meaning |
 |---|---|
-| `esp_port` | ESP32 serial port (e.g. `COM3`). |
+| `esp_port` | ESP32 serial port (legacy USB transport). |
 | `gui_scale` | UI scale factor (0.5 – 3.0). |
 | `accent` | Accent name: `Blue`, `Green`, `Purple`, `Orange`, `Red`. |
 | `theme` | `dark` or `light`. |
 | `classroom_email` | Google Classroom email. |
+| `class_aliases` | `{full course name: short alias}` used in tasks and the display. |
+| `device_name` | BLE name the display advertises (default `Nova`). |
+| `device_ble_enabled` | Run the BLE central/push loop. |
+| `device_refresh_seconds` | Seconds between full pushes (60 – 86400). |
+| `device_chunk_bytes` | ATT write size override (`0` = derive from MTU). |
+| `device_token` | Bearer token for the HTTP device API. |
+| `device_ha_entities` | Exact Home Assistant entity ids for the display. |
 
 ### Constants
 
@@ -127,10 +137,36 @@ Allowed `update_task` fields: `title`, `description`, `due_date`, `due_time`,
 |---|---|
 | `ha_status()` | `{ok, connected, error}` |
 | `get_ha_entities()` | `dict` |
+| `ha_services()` | `{domain: [service, ...]}` |
 | `ha_toggle(entity_id)` | `bool` |
 | `ha_turn_on(entity_id)` | `bool` |
 | `ha_turn_off(entity_id)` | `bool` |
 | `ha_call_service(domain, service, entity_id=None, **data)` | result |
+
+The Home Assistant page exposes per-domain quick actions (toggle,
+open/close, play/pause, …), brightness/temperature/volume dialogs, and a
+free-form **Call service** dialog backed by `ha_services()`. Service `data`
+is passed through as keyword arguments, so keys such as `brightness_pct`,
+`temperature`, `rgb_color` and `volume_level` work directly.
+
+## ESP32 device link (NDP/1)
+
+The display protocol is documented in [ESP32_INTERFACE.md](ESP32_INTERFACE.md).
+`deviceapi.py` builds the payloads and handles actions; `blelink.py` is the BLE
+central. The same data is also served at `/api/device/v1/*` for testing.
+
+| Function | Returns |
+|---|---|
+| `device_source()` | Consistent copy of the data used by the payload |
+| `device_snapshot()` | Full snapshot bundle (sections + metadata) |
+| `device_status()` | Enriched `state.device` (settings, capabilities) |
+| `device_dispatch(request)` | Action response dict |
+| `device_http_base()` | LAN URL for the HTTP reference API |
+| `device_token()` | HTTP bearer token (creates one on first use) |
+| `update_device_settings(**changes)` | Saved settings dict |
+| `start_device_link()` / `stop_device_link()` | Start/stop the BLE worker |
+| `push_device_snapshot()` | Queue a push |
+| `reconnect_device()` | Drop the BLE session and retry |
 
 ## Google Classroom
 
@@ -139,13 +175,19 @@ Allowed `update_task` fields: `title`, `description`, `due_date`, `due_time`,
 | `load_classroom_feed()` | `{last_updated, assignments}` |
 | `run_classroom_scraper(wait=False)` | `"running"` (or final status with `wait=True`) |
 | `classroom_is_running()` | `bool` |
+| `get_class_aliases()` | `{full course name: alias}` |
+| `update_class_aliases(mapping)` | saved mapping |
+| `set_class_alias(class_name, alias)` | saved mapping (`alias=""` clears) |
+| `class_display_name(class_name)` | alias or the original name |
+| `classroom_classes()` | known course names (classes.json + aliases + feed) |
 
 Assignments are normalised to:
 
 ```python
 {
     "title": "...",
-    "class_name": "...",
+    "class_name": "...",       # alias when configured
+    "class_full": "...",       # original Google Classroom course name
     "display_title": "Name (Class)",  # or just Name
     "due_date": "YYYY-MM-DD",
     "due_time": "11:59 PM",
@@ -155,16 +197,21 @@ Assignments are normalised to:
 }
 ```
 
+Class aliases live in `settings.json` under `class_aliases` and are applied by
+the scraper (so synced tasks get short titles) and again when the feed is
+normalised. The Classroom page has an **Aliases** editor.
+
 ---
 
 ## The UI
 
 `gui.py` is the NiceGUI front-end (sidebar, dashboard, tasks, calendar, Home
-Assistant, classroom, settings). `main.py` starts it through
-`gui.nicegui_main()`. Run:
+Assistant, classroom, device, settings). `main.py` starts it through
+`gui.nicegui_main()`. The Device page (`/device`) enables the BLE link, shows
+the link status and payload preview, and exposes the HTTP token. Run:
 
 ```powershell
-& 'C:\Users\calvi\miniconda3\python.exe' main.py
+& .\.conda\python.exe main.py
 ```
 
 To build a different UI, load the backend as shown above, build your pages, and

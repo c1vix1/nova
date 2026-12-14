@@ -9,11 +9,13 @@ All data comes from ``guiapi.py``; this module only renders it.
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from datetime import date
 
-from nicegui import background_tasks, run, ui
+from nicegui import app, background_tasks, run, ui
 
+import deviceapi
 import guiapi as gui
 
 # ---------------------------------------------------------------------------
@@ -25,6 +27,7 @@ NAV = [
     ('/calendar', 'Calendar', 'calendar_month'),
     ('/home-assistant', 'Home Assistant', 'home'),
     ('/classroom', 'Classroom', 'school'),
+    ('/device', 'Device', 'devices'),
     ('/settings', 'Settings', 'settings'),
 ]
 
@@ -62,6 +65,38 @@ DOMAIN_ICONS = {
     'person': 'person',
     'input_boolean': 'toggle_on',
 }
+
+
+def domain_actions(domain: str) -> list[tuple[str, str]]:
+    """Quick services exposed in each entity's menu."""
+    if domain == 'scene':
+        return [('Activate', 'turn_on')]
+    if domain == 'script':
+        return [('Run', 'turn_on')]
+    if domain == 'button':
+        return [('Press', 'press')]
+    if domain == 'input_button':
+        return [('Press', 'press')]
+    if domain == 'cover':
+        return [('Open', 'open_cover'), ('Close', 'close_cover'),
+                ('Stop', 'stop_cover')]
+    if domain == 'valve':
+        return [('Open', 'open_valve'), ('Close', 'close_valve')]
+    if domain == 'lock':
+        return [('Lock', 'lock'), ('Unlock', 'unlock')]
+    if domain == 'vacuum':
+        return [('Start', 'start'), ('Pause', 'pause'),
+                ('Return to dock', 'return_to_base')]
+    if domain in {'light', 'switch', 'fan', 'input_boolean', 'automation',
+                  'siren', 'humidifier', 'water_heater'}:
+        return [('Toggle', 'toggle'), ('Turn on', 'turn_on'),
+                ('Turn off', 'turn_off')]
+    if domain == 'climate':
+        return [('Turn on', 'turn_on'), ('Turn off', 'turn_off')]
+    if domain == 'media_player':
+        return [('Play / pause', 'media_play_pause'), ('Turn on', 'turn_on'),
+                ('Turn off', 'turn_off')]
+    return []
 
 
 def accent_color() -> str:
@@ -142,6 +177,18 @@ def shell(active: str, title: str, subtitle: str = ''):
             with ui.column().classes('px-2 pb-2 gap-1 text-xs text-grey-6'):
                 ui.label(f"Tasks: {gui.state.task_summary.get('pending', 0)} pending")
                 ui.label(f'Classroom: {gui.state.classroom_status}')
+                device_state = gui.state.device.get('state') or (
+                    'ready' if gui.state.settings.get('device_ble_enabled') else 'off'
+                )
+                device_label = ui.label(f'Display: {device_state}')
+
+                def refresh_device_label() -> None:
+                    current = gui.state.device.get('state') or (
+                        'ready' if gui.state.settings.get('device_ble_enabled') else 'off'
+                    )
+                    device_label.set_text(f'Display: {current}')
+
+                ui.timer(2.0, refresh_device_label)
                 ui.label(f'Scale: {scale:g}x')
                 ui.label('Nova Server').classes('text-grey-7 pt-2')
 
@@ -463,7 +510,11 @@ def home_assistant_page() -> None:
             else:
                 ui.notify(f'{len(gui.state.ha_entities)} entities', type='positive')
 
-        with ui.row().classes('w-full justify-end'):
+        with ui.row().classes('w-full items-center justify-between'):
+            ui.button(
+                'Call service', icon='bolt',
+                on_click=lambda: ha_service_dialog(entities_view.refresh),
+            ).props('flat color=grey')
             ui.button('Refresh', icon='refresh', on_click=refresh).props('unelevated')
 
         entities_view()
@@ -481,29 +532,338 @@ def entity_row(entity_id: str, entity: dict, refresh) -> None:
     else:
         color = 'blue-5'
 
-    async def toggle() -> None:
+    domain = entity['domain']
+
+    async def run_action(service: str, extra: dict | None = None) -> None:
         try:
-            await run.io_bound(gui.ha_toggle, entity_id)
+            await run.io_bound(
+                gui.ha_call_service, domain, service, entity_id, **(extra or {})
+            )
         except Exception as exc:
             ui.notify(str(exc), type='negative')
             return
+        ui.notify(f'{domain}.{service}', type='positive')
         refresh()
 
+    async def toggle() -> None:
+        await run_action('turn_on' if domain == 'scene' else 'toggle')
+
     with ui.row().classes('w-full items-center gap-3 py-2 border-b border-white/5'):
-        ui.icon(DOMAIN_ICONS.get(entity['domain'], 'devices'),
+        ui.icon(DOMAIN_ICONS.get(domain, 'devices'),
                 size='1.1rem').style('color: #a5b4fc')
         with ui.column().classes('flex-1 gap-0 min-w-0'):
             ui.label(entity.get('name') or entity_id).classes('text-sm text-white')
             ui.label(entity_id).classes('text-xs text-grey-6')
         ui.badge(state, color=color).props('outline')
-        if entity['domain'] in TOGGLE_DOMAINS:
+        if domain in TOGGLE_DOMAINS:
             ui.button(icon='power_settings_new', on_click=toggle).props(
                 'flat round dense color=grey-5')
+        with ui.button(icon='more_vert').props('flat round dense color=grey-6'):
+            with ui.menu():
+                for label, service in domain_actions(domain):
+                    ui.menu_item(label, on_click=lambda s=service: run_action(s))
+                if domain == 'light':
+                    ui.separator()
+                    ui.menu_item(
+                        'Set brightness…',
+                        on_click=lambda: ha_brightness_dialog(entity_id, entity, refresh),
+                    )
+                if domain == 'climate':
+                    ui.separator()
+                    ui.menu_item(
+                        'Set temperature…',
+                        on_click=lambda: ha_temperature_dialog(entity_id, entity, refresh),
+                    )
+                if domain == 'media_player':
+                    ui.separator()
+                    ui.menu_item(
+                        'Set volume…',
+                        on_click=lambda: ha_volume_dialog(entity_id, entity, refresh),
+                    )
+                ui.separator()
+                ui.menu_item(
+                    'Call service…',
+                    on_click=lambda: ha_service_dialog(refresh, entity_id),
+                )
+
+
+def ha_brightness_dialog(entity_id: str, entity: dict, refresh) -> None:
+    attrs = entity.get('attributes') or {}
+    current = attrs.get('brightness')
+    pct = round(float(current) / 255 * 100) if isinstance(current, (int, float)) else 100
+    pct = max(0, min(100, pct))
+
+    with ui.dialog() as dialog, ui.card().classes('w-80 gap-2'):
+        ui.label(f"Brightness · {entity.get('name') or entity_id}").classes(
+            'text-base font-semibold text-white')
+        value_label = ui.label(f'{pct}%').classes('text-sm text-grey-5')
+        slider = ui.slider(
+            min=0, max=100, value=pct, step=1,
+            on_change=lambda e: value_label.set_text(f'{int(e.value)}%'),
+        ).props('label')
+
+        async def apply() -> None:
+            try:
+                await run.io_bound(
+                    gui.ha_call_service, 'light', 'turn_on', entity_id,
+                    brightness_pct=int(slider.value),
+                )
+            except Exception as exc:
+                ui.notify(str(exc), type='negative')
+                return
+            dialog.close()
+            refresh()
+
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Cancel', on_click=dialog.close).props('flat color=grey')
+            ui.button('Apply', icon='check', on_click=apply).props('unelevated')
+
+    dialog.open()
+
+
+def ha_temperature_dialog(entity_id: str, entity: dict, refresh) -> None:
+    attrs = entity.get('attributes') or {}
+    current = attrs.get('temperature')
+    if not isinstance(current, (int, float)):
+        current = attrs.get('target_temp')
+    if not isinstance(current, (int, float)):
+        current = 21
+    min_temp = attrs.get('min_temp') if isinstance(attrs.get('min_temp'), (int, float)) else 7
+    max_temp = attrs.get('max_temp') if isinstance(attrs.get('max_temp'), (int, float)) else 35
+    step = attrs.get('target_temp_step') if isinstance(attrs.get('target_temp_step'), (int, float)) else 0.5
+
+    with ui.dialog() as dialog, ui.card().classes('w-80 gap-2'):
+        ui.label(f"Temperature · {entity.get('name') or entity_id}").classes(
+            'text-base font-semibold text-white')
+        number = ui.number(
+            'Target temperature', value=float(current),
+            min=float(min_temp), max=float(max_temp), step=float(step),
+        ).props('outlined dense').classes('w-full')
+
+        async def apply() -> None:
+            try:
+                await run.io_bound(
+                    gui.ha_call_service, 'climate', 'set_temperature', entity_id,
+                    temperature=float(number.value),
+                )
+            except Exception as exc:
+                ui.notify(str(exc), type='negative')
+                return
+            dialog.close()
+            refresh()
+
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Cancel', on_click=dialog.close).props('flat color=grey')
+            ui.button('Apply', icon='check', on_click=apply).props('unelevated')
+
+    dialog.open()
+
+
+def ha_volume_dialog(entity_id: str, entity: dict, refresh) -> None:
+    attrs = entity.get('attributes') or {}
+    current = attrs.get('volume_level')
+    level = float(current) if isinstance(current, (int, float)) else 0.5
+    level = max(0.0, min(1.0, level))
+
+    with ui.dialog() as dialog, ui.card().classes('w-80 gap-2'):
+        ui.label(f"Volume · {entity.get('name') or entity_id}").classes(
+            'text-base font-semibold text-white')
+        value_label = ui.label(f'{round(level * 100)}%').classes('text-sm text-grey-5')
+        slider = ui.slider(
+            min=0, max=1, value=level, step=0.01,
+            on_change=lambda e: value_label.set_text(f'{round(e.value * 100)}%'),
+        ).props('label')
+
+        async def apply() -> None:
+            try:
+                await run.io_bound(
+                    gui.ha_call_service, 'media_player', 'volume_set', entity_id,
+                    volume_level=float(slider.value),
+                )
+            except Exception as exc:
+                ui.notify(str(exc), type='negative')
+                return
+            dialog.close()
+            refresh()
+
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Cancel', on_click=dialog.close).props('flat color=grey')
+            ui.button('Apply', icon='check', on_click=apply).props('unelevated')
+
+    dialog.open()
+
+
+async def ha_service_dialog(refresh, entity_id: str | None = None) -> None:
+    """Free-form service caller for anything the quick menus do not cover."""
+    try:
+        services = await run.io_bound(gui.ha_services)
+    except Exception as exc:
+        ui.notify(str(exc), type='negative')
+        return
+
+    domains = sorted(services)
+    if not domains:
+        ui.notify('Home Assistant returned no services', type='warning')
+        return
+
+    initial_domain = (entity_id.split('.', 1)[0] if entity_id else '') or domains[0]
+    if initial_domain not in services:
+        initial_domain = domains[0]
+    initial_services = services.get(initial_domain) or []
+
+    with ui.dialog() as dialog, ui.card().classes('w-[560px] max-w-full gap-3'):
+        ui.label('Call Home Assistant service').classes(
+            'text-lg font-semibold text-white')
+        ui.label(
+            'Pick any domain and service. Add the entity id and JSON data the '
+            'service expects.'
+        ).classes('text-xs text-grey-6')
+
+        domain_select = ui.select(
+            domains, value=initial_domain, label='Domain',
+        ).props('outlined dense').classes('w-full')
+
+        service_select = ui.select(
+            initial_services,
+            value=initial_services[0] if initial_services else None,
+            label='Service',
+        ).props('outlined dense').classes('w-full')
+
+        def change_domain(event) -> None:
+            options = services.get(event.value) or []
+            service_select.set_options(
+                options, value=options[0] if options else None,
+            )
+            if not entity_id:
+                current = (entity_input.value or '').strip()
+                if not current or current.endswith('.'):
+                    entity_input.set_value(f'{event.value}.')
+
+        domain_select.on_value_change(change_domain)
+
+        entity_input = ui.input(
+            'Entity id (optional)',
+            value=entity_id or f'{initial_domain}.',
+        ).props('outlined dense').classes('w-full')
+        data_input = ui.textarea(
+            'Service data (JSON object)', value='{}',
+        ).props('outlined dense').classes('w-full font-mono')
+
+        async def call() -> None:
+            domain = (domain_select.value or '').strip()
+            service = (service_select.value or '').strip()
+            if not domain or not service:
+                ui.notify('Pick a domain and a service', type='warning')
+                return
+            try:
+                payload = json.loads((data_input.value or '{}').strip() or '{}')
+            except Exception as exc:
+                ui.notify(f'Invalid JSON: {exc}', type='negative')
+                return
+            if not isinstance(payload, dict):
+                ui.notify('Service data must be a JSON object', type='warning')
+                return
+            target = (entity_input.value or '').strip() or None
+            if target and target.endswith('.'):
+                target = None
+            try:
+                await run.io_bound(
+                    gui.ha_call_service, domain, service, target, **payload
+                )
+            except Exception as exc:
+                ui.notify(str(exc), type='negative')
+                return
+            dialog.close()
+            ui.notify(f'{domain}.{service} called', type='positive')
+            refresh()
+
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Cancel', on_click=dialog.close).props('flat color=grey')
+            ui.button('Call', icon='bolt', on_click=call).props('unelevated')
+
+    dialog.open()
 
 
 # ---------------------------------------------------------------------------
 # Classroom
 # ---------------------------------------------------------------------------
+def class_alias_dialog(on_saved=None) -> None:
+    """Editor for short display names of Google Classroom courses."""
+    aliases = gui.get_class_aliases()
+    names = gui.classroom_classes()
+    entries: list[tuple[str, object]] = []
+
+    with ui.dialog() as dialog, ui.card().classes(
+        'w-[820px] max-w-full gap-3').style(CARD_STYLE):
+        ui.label('Class aliases').classes('text-lg font-semibold text-white')
+        ui.label(
+            'An alias replaces a long course name in assignments, synced tasks '
+            'and on the display. Clear the field to remove it.'
+        ).classes('text-xs text-grey-6')
+
+        if not names:
+            ui.label(
+                'No courses found yet. Run the scraper once so Nova can learn '
+                'the course names.'
+            ).classes('text-sm text-grey-5')
+        else:
+            with ui.scroll_area().classes('w-full max-h-[50vh]'):
+                with ui.column().classes('w-full gap-1 pr-2'):
+                    for name in names:
+                        with ui.row().classes(
+                            'w-full items-center gap-3 no-wrap py-1'
+                        ):
+                            with ui.column().classes('flex-1 min-w-0 gap-0'):
+                                ui.label(name).classes(
+                                    'text-xs text-grey-5 whitespace-normal '
+                                    'break-words leading-snug')
+                            field = ui.input(
+                                value=aliases.get(name, ''), placeholder='Alias',
+                            ).props('outlined dense').classes(
+                                'w-48 shrink-0')
+                            entries.append((name, field))
+
+        with ui.expansion('Add alias for another class', icon='add').classes('w-full'):
+            with ui.column().classes('w-full gap-2'):
+                extra_name = ui.input('Full class name').props(
+                    'outlined dense').classes('w-full')
+                extra_alias = ui.input('Alias').props(
+                    'outlined dense').classes('w-full')
+
+                def add_extra() -> None:
+                    try:
+                        gui.set_class_alias(extra_name.value, extra_alias.value)
+                    except Exception as exc:
+                        ui.notify(str(exc), type='negative')
+                        return
+                    dialog.close()
+                    if on_saved:
+                        on_saved()
+                    ui.notify('Alias added', type='positive')
+
+                with ui.row().classes('w-full justify-end'):
+                    ui.button('Add', icon='add', on_click=add_extra).props(
+                        'flat color=grey')
+
+        def save() -> None:
+            mapping = {
+                name: field.value
+                for name, field in entries
+                if (field.value or '').strip()
+            }
+            gui.update_class_aliases(mapping)
+            dialog.close()
+            if on_saved:
+                on_saved()
+            ui.notify('Class aliases saved', type='positive')
+
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Cancel', on_click=dialog.close).props('flat color=grey')
+            ui.button('Save aliases', icon='save', on_click=save).props('unelevated')
+
+    dialog.open()
+
+
 @ui.page('/classroom')
 def classroom_page() -> None:
     with shell('/classroom', 'Google Classroom', 'Assignments sync into Tasks'):
@@ -564,11 +924,19 @@ def classroom_page() -> None:
         def save_settings() -> None:
             ui.navigate.to('/settings')
 
+        def open_aliases() -> None:
+            def reload_feed() -> None:
+                gui.refresh_classroom_feed()
+                feed_view.refresh()
+            class_alias_dialog(reload_feed)
+
         with ui.row().classes('w-full items-center justify-between gap-3'):
             with ui.row().classes('items-center gap-3'):
                 ui.icon('science', size='1.1rem').style('color: #a5b4fc')
                 status_label
             with ui.row().classes('gap-2'):
+                ui.button('Aliases', icon='label', on_click=open_aliases).props(
+                    'flat color=grey')
                 ui.button('Credentials', icon='key', on_click=save_settings).props(
                     'flat color=grey')
                 ui.button('Run scraper', icon='play_arrow',
@@ -591,6 +959,231 @@ def classroom_page() -> None:
                               type='negative')
 
         ui.timer(1.0, poll)
+
+
+# ---------------------------------------------------------------------------
+# ESP32 device
+# ---------------------------------------------------------------------------
+DEVICE_STATE_COLORS = {
+    'connected': 'green-5',
+    'scanning': 'amber-5',
+    'connecting': 'amber-5',
+    'waiting': 'amber-5',
+    'starting': 'blue-5',
+    'disabled': 'grey-6',
+    'stopped': 'grey-6',
+    'disconnected': 'grey-6',
+    'unavailable': 'red-5',
+    'error': 'red-5',
+}
+
+DEVICE_INTERVALS = {
+    300: '5 minutes',
+    900: '15 minutes',
+    1800: '30 minutes',
+    3600: '1 hour',
+}
+
+
+@ui.page('/device')
+def device_page() -> None:
+    with shell('/device', 'ESP32 display',
+               'Bluetooth Low Energy · Nova Device Protocol v1'):
+        gui.start_device_link()
+        settings = gui.state.settings
+
+        def toggle_link(event) -> None:
+            gui.update_device_settings(device_ble_enabled=bool(event.value))
+            ui.notify(
+                'BLE link enabled' if event.value else 'BLE link disabled',
+                type='positive',
+            )
+            live_status.refresh()
+
+        def push_now() -> None:
+            if gui.push_device_snapshot():
+                ui.notify('Snapshot queued for the next connection', type='positive')
+            else:
+                ui.notify('BLE worker is not available', type='negative')
+
+        def reconnect() -> None:
+            gui.reconnect_device()
+            ui.notify('Reconnecting…', type='ongoing')
+            ui.timer(1.5, live_status.refresh, once=True)
+
+        with panel():
+            with ui.row().classes('w-full items-center gap-3'):
+                ui.icon('bluetooth', size='1.3rem').style(f'color: {accent_color()}')
+                ui.label('BLE link').classes('text-lg font-semibold text-white')
+                ui.space()
+                ui.switch(
+                    'Enabled',
+                    value=bool(settings.get('device_ble_enabled')),
+                    on_change=toggle_link,
+                )
+
+            ui.label(
+                'The server is the BLE central: it connects to the display, writes '
+                'the snapshot sections, and answers action requests.'
+            ).classes('text-xs text-grey-6')
+
+            with ui.row().classes('w-full gap-3 flex-wrap items-end'):
+                name_input = ui.input(
+                    'Advertised name', value=settings.get('device_name', 'Nova'),
+                ).props('outlined dense').classes('w-48')
+                interval_input = ui.select(
+                    DEVICE_INTERVALS,
+                    value=int(settings.get('device_refresh_seconds') or 900),
+                    label='Push interval',
+                ).props('outlined dense').classes('w-44')
+
+                def save_controls() -> None:
+                    gui.update_device_settings(
+                        device_name=name_input.value or 'Nova',
+                        device_refresh_seconds=interval_input.value,
+                    )
+                    ui.notify('Device settings saved', type='positive')
+                    live_status.refresh()
+
+                ui.button('Save', icon='save', on_click=save_controls).props(
+                    'unelevated')
+
+            with ui.row().classes('w-full gap-2'):
+                ui.button('Push now', icon='send', on_click=push_now).props(
+                    'flat color=grey')
+                ui.button('Reconnect', icon='sync', on_click=reconnect).props(
+                    'flat color=grey')
+
+            @ui.refreshable
+            def live_status() -> None:
+                status = gui.device_status()
+                state = str(status.get('state') or 'disabled')
+                color = DEVICE_STATE_COLORS.get(state, 'blue-5')
+
+                with ui.row().classes('w-full items-center gap-2 pt-1'):
+                    ui.badge(state, color=color).props('outline')
+                    if status.get('connected'):
+                        ui.badge('connected', color='green-5').props('outline')
+                    if status.get('pushing'):
+                        ui.badge('pushing', color='blue-5').props('outline')
+                    if not status.get('bleak_installed'):
+                        ui.badge('bleak missing', color='red-5').props('outline')
+
+                if not status.get('bleak_installed'):
+                    ui.label(
+                        'The bleak package is required for Bluetooth. '
+                        'Install it with:'
+                    ).classes('text-sm text-amber-3')
+                    ui.code('pip install bleak', language='bash').classes('w-full')
+                if status.get('error'):
+                    ui.label(str(status['error'])).classes('text-sm text-amber-3')
+
+                fields = [
+                    ('Device', status.get('device_name')),
+                    ('Address', status.get('address')),
+                    ('Firmware', status.get('firmware')),
+                    ('MTU', status.get('mtu')),
+                    ('Chunk', f"{status.get('chunk_bytes')} bytes"
+                     if status.get('chunk_bytes') else None),
+                    ('Revision', status.get('revision')),
+                    ('Last push', status.get('last_push')),
+                    ('Pushes', status.get('pushes')),
+                    ('Frames', status.get('frames_sent')),
+                    ('Last payload', f"{status.get('last_bytes')} bytes"
+                     if status.get('last_bytes') else None),
+                ]
+                with ui.grid(columns=2).classes('w-full gap-x-6 gap-y-1 pt-2'):
+                    for label, value in fields:
+                        if value in (None, ''):
+                            continue
+                        with ui.row().classes('items-center gap-2'):
+                            ui.label(label).classes('text-xs text-grey-6 w-24')
+                            ui.label(str(value)).classes('text-sm text-white break-all')
+
+            live_status()
+            ui.timer(2.0, live_status.refresh)
+
+        @ui.refreshable
+        def sections_view() -> None:
+            snapshot = gui.device_snapshot()
+            with panel():
+                with ui.row().classes('w-full items-center justify-between'):
+                    ui.label('Snapshot sections').classes(
+                        'text-lg font-semibold text-white')
+                    ui.label(
+                        f"revision {snapshot['revision']} · "
+                        f"{snapshot['total_bytes']} bytes"
+                    ).classes('text-xs text-grey-5')
+
+                rows = [
+                    {
+                        'id': section_id,
+                        'section': snapshot['sections'][section_id]['name'],
+                        'bytes': snapshot['sections'][section_id]['bytes'],
+                        'items': snapshot['sections'][section_id]['items'],
+                        'sha256': snapshot['sections'][section_id]['sha256'][:8],
+                    }
+                    for section_id in snapshot['order']
+                ]
+                ui.table(
+                    columns=[
+                        {'name': 'id', 'label': 'ID', 'field': 'id',
+                         'align': 'left'},
+                        {'name': 'section', 'label': 'Section',
+                         'field': 'section', 'align': 'left'},
+                        {'name': 'bytes', 'label': 'Bytes', 'field': 'bytes',
+                         'align': 'right'},
+                        {'name': 'items', 'label': 'Items', 'field': 'items',
+                         'align': 'right'},
+                        {'name': 'sha256', 'label': 'SHA-256', 'field': 'sha256',
+                         'align': 'left'},
+                    ],
+                    rows=rows,
+                    row_key='id',
+                ).props('flat dense dark').classes('w-full')
+
+                with ui.expansion('JSON payload', icon='code').classes('w-full'):
+                    preview = {
+                        snapshot['sections'][section_id]['name']:
+                            snapshot['sections'][section_id]['data']
+                        for section_id in snapshot['order']
+                    }
+                    ui.code(
+                        json.dumps(preview, indent=2), language='json',
+                    ).classes('w-full max-h-96')
+
+                with ui.row().classes('w-full justify-end'):
+                    ui.button('Rebuild', icon='refresh',
+                              on_click=sections_view.refresh).props(
+                        'flat color=grey')
+
+        sections_view()
+
+        with panel():
+            ui.label('HTTP reference API').classes('text-lg font-semibold text-white')
+            ui.label(
+                'The same sections over HTTP. Useful for firmware tests, a phone '
+                'preview, or a Wi-Fi fallback transport.'
+            ).classes('text-xs text-grey-6')
+
+            base = gui.device_http_base()
+            token = gui.device_token()
+            ui.label(base).classes('text-sm text-white pt-1')
+            ui.input(
+                'Token', value=token, password=True,
+                password_toggle_button=True,
+            ).props('outlined dense').classes('w-full max-w-xl')
+
+            ui.code(
+                f'curl "{base}/api/device/v1/health"\n'
+                f'curl -H "X-Nova-Token: {token}" '
+                f'"{base}/api/device/v1/snapshot"\n'
+                f'curl -X POST -H "X-Nova-Token: {token}" '
+                f'-H "Content-Type: application/json" '
+                f'-d \'{{"id":"1","action":"device.ping"}}\' '
+                f'"{base}/api/device/v1/action"',
+                language='bash',
+            ).classes('w-full')
 
 
 # ---------------------------------------------------------------------------
@@ -633,7 +1226,27 @@ def settings_page() -> None:
                 ).props('outlined dense').classes('w-40')
 
         with panel():
-            ui.label('ESP32').classes('text-lg font-semibold text-white')
+            ui.label('ESP32 display').classes('text-lg font-semibold text-white')
+            status = gui.device_status()
+            state = str(status.get('state') or 'disabled')
+            with ui.row().classes('items-center gap-2'):
+                ui.badge(state, color=DEVICE_STATE_COLORS.get(state, 'blue-5')).props(
+                    'outline')
+                ui.label(
+                    f"Bluetooth Low Energy · name {status.get('device_name')!r}"
+                ).classes('text-sm text-grey-5')
+            ui.label(
+                'The display pulls the Nova Device Protocol snapshot over BLE. '
+                'Transport, pairing and payload details live in ESP32_INTERFACE.md.'
+            ).classes('text-xs text-grey-6')
+            with ui.row().classes('w-full justify-end'):
+                ui.button(
+                    'Device settings', icon='devices',
+                    on_click=lambda: ui.navigate.to('/device'),
+                ).props('unelevated')
+
+        with panel():
+            ui.label('ESP32 serial (legacy)').classes('text-lg font-semibold text-white')
             ports = gui.list_serial_ports()
             saved_port = settings.get('esp_port', '')
             if saved_port and saved_port not in ports:
@@ -703,7 +1316,12 @@ def settings_page() -> None:
                 password_input.value = ''
                 ui.notify('Classroom credentials saved', type='positive')
 
-            with ui.row().classes('w-full justify-end'):
+            with ui.row().classes('w-full justify-end gap-2'):
+                ui.button(
+                    'Class aliases', icon='label',
+                    on_click=lambda: class_alias_dialog(
+                        lambda: gui.refresh_classroom_feed()),
+                ).props('flat color=grey')
                 ui.button('Save credentials', icon='save',
                           on_click=save_credentials).props('unelevated')
 
@@ -714,6 +1332,11 @@ def settings_page() -> None:
 def main() -> None:
     gui.init()
     gui.refresh_local()
+
+    # Device protocol: HTTP reference routes + the background BLE worker.
+    deviceapi.register_routes(app)
+    gui.start_device_link()
+    app.on_shutdown(gui.stop_device_link)
 
     try:
         ui.run(
@@ -727,6 +1350,8 @@ def main() -> None:
     except KeyboardInterrupt:
         # Ctrl+C stops uvicorn; exit quietly instead of printing a traceback.
         print('\nNova stopped.')
+    finally:
+        gui.stop_device_link()
 
 
 def nicegui_main() -> None:

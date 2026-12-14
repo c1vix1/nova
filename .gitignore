@@ -1,12 +1,74 @@
+# ===========================================================================
+# Nova .gitignore
+# ===========================================================================
+
+# --- Environment -----------------------------------------------------------
 .env
-api/.playwrite_profile/
-api/playwrite_profile/
-.playwright_profile/
-classmgr_api_feed.json
-task_manager_feed.json
-__pycache__/
-set-password.py
-classes.json
+.env.*
+!.env.example
+*.env
+!*.env.example
+components/.env
+
+# --- Local settings & state ------------------------------------------------
+/settings.json
+/entityused.json
+/main.db
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite3-journal
+/task_manager_feed.json
+*_feed.json
+/error_screenshot.png
+/screenshots/
+
+# --- Credentials, passwords & tokens --------------------------------------
 credentials.json
+!credentials.json.example
 token.json
-credentials.json
+client_secret*.json
+*.pem
+*.key
+*.p12
+*.pfx
+set-password.py
+!set-password.py.example
+
+# --- Google Classroom scraper ---------------------------------------------
+.playwright_profile/
+api/.playwright_profile/
+api/playwright_profile/
+components/classes.json
+
+# --- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+.conda/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# --- Editors / OS ----------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+
+# --- Logs / misc -----------------------------------------------------------
+*.log

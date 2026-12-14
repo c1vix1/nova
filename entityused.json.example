@@ -1,0 +1,4 @@
+{
+    "fan_entity": "fan.your_fan",
+    "light_entity": "light.your_light"
+}

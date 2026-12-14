@@ -22,9 +22,10 @@ maintainers = [
 ]
 dependencies = [
   "homeassistant-api",
+  "bleak",
   "playwright",
   "keyring",
-  "dotenv",
+  "python-dotenv",
   "customtkinter",
   "PySide6",
   "google-api-python-client",

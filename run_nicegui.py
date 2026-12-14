@@ -221,22 +221,16 @@ def classroom_page():
             feed_status = ui.label('Idle').classes('status')
         ui.button('Run Scraper', on_click=lambda: run_scraper(feed_status)).classes('scraper-btn')
 
-        # ---- Simple feed display (last feed file) ----
+        # ---- Simple feed display (last classroom scrape) ----
         ui.label('Last updated: —').classes('last-updated')
-        # Show a few assignments from the feed if it exists
-        import os, json as _json
-        feed_path = os.path.join(BASE_DIR, "task_manager_feed.json")
-        if os.path.exists(feed_path):
-            try:
-                with open(feed_path, "r", encoding="utf-8") as _f:
-                    data = _json.load(_f)
-                assignments = data.get("assignments", [])
-                ui.label(f"Last updated: {data.get('last_updated','?')}").classes('last-updated')
-                for a in assignments[:5]:  # show first 5
-                    txt = f"{a.get('name','?')} – {a.get('class','?')} – Due {a.get('month','?')}/{a.get('day','?')}/{a.get('year','?')}"
-                    ui.label(txt).classes('assignment-line')
-            except Exception as e:
-                ui.label(f"Error reading feed: {e}").classes('error')
+        # Show a few assignments from the classroom feed
+        import guiapi as gui
+        feed = gui.load_classroom_feed()
+        ui.label(f"Last updated: {feed.get('last_updated','?')}").classes('last-updated')
+        assignments = feed.get('assignments', [])
+        for a in assignments[:5]:  # show first 5
+            txt = f"{a.get('name','?')} – {a.get('class_name','?')} – Due {a.get('due_date','?')}"
+            ui.label(txt).classes('assignment-line')
 
 
 # ----------------------------------------------------------------------
